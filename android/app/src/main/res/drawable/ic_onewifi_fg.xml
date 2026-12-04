@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer minimalist white Wi-Fi arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M29,46 C42.8,33.5 65.2,33.5 79,46"
+        android:strokeWidth="5.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Middle arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M38,56 C46.8,48 61.2,48 70,56"
+        android:strokeWidth="5.2"
+        android:strokeColor="#E4E4E7"
+        android:strokeLineCap="round" />
+    <!-- Inner arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M46.5,65.5 C50.7,61.8 57.3,61.8 61.5,65.5"
+        android:strokeWidth="5.2"
+        android:strokeColor="#A1A1AA"
+        android:strokeLineCap="round" />
+    <!-- Center pulse dot -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,71.5 A4,4 0 1,1 53.99,71.5 Z" />
+</vector>

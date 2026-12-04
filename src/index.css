@@ -1,0 +1,74 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    font-size: 16px;
+    height: auto;
+    overflow-x: clip;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  body {
+    background-color: #050507;
+    color: #f4f4f5;
+    min-height: 100dvh;
+    height: auto;
+    overflow-x: clip;
+    overflow-y: visible;
+    -webkit-tap-highlight-color: transparent;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  }
+  button,
+  a {
+    touch-action: manipulation;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.onyx-card {
+  @apply bg-[#0b0b0e] border border-[#1d1d24] rounded-2xl min-w-0;
+}
+
+.onyx-inset {
+  @apply bg-[#070709] border border-[#1a1a21] rounded-xl min-w-0;
+}
+
+.onyx-input {
+  @apply w-full min-h-[44px] rounded-xl bg-[#070709] border border-[#262630] px-4 py-2.5 text-sm sm:text-base text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-zinc-300 transition;
+}
+
+.btn-onyx-primary {
+  @apply inline-flex items-center justify-center gap-2 min-h-[42px] whitespace-nowrap rounded-xl bg-white hover:bg-zinc-200 text-zinc-950 font-semibold px-4 py-2.5 text-sm tracking-wide transition active:scale-[0.98] disabled:opacity-40;
+}
+
+.btn-onyx-secondary {
+  @apply inline-flex items-center justify-center gap-2 min-h-[42px] whitespace-nowrap rounded-xl bg-[#121218] hover:bg-[#1a1a22] border border-[#282833] text-zinc-100 font-medium px-4 py-2.5 text-sm transition active:scale-[0.98] disabled:opacity-40;
+}
+
+.btn-onyx-danger {
+  @apply inline-flex items-center justify-center gap-2 min-h-[42px] whitespace-nowrap rounded-xl bg-[#1e0d11] hover:bg-[#2c1318] border border-[#4a1c25] text-red-400 font-medium px-4 py-2.5 text-sm transition active:scale-[0.98] disabled:opacity-40;
+}
