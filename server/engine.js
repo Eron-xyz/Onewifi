@@ -1,4 +1,5 @@
-import { db, getSetting, setSetting, addAuditLog, decryptLocalSecret } from './db.js';
+import { approvalAlerts, approvalEnabled, reconcileApproval, recordStations, startApprovalScheduler } from './admission.js';
+import { db, getSetting, setSetting, addAuditLog, decryptLocalSecret, readWifi, encryptLocalSecret } from './db.js';
 import { getSystemIpConfig, scanLocalLan, runRealPing } from './networkTools.js';
 import {
   discoverUpnpGateway,
@@ -9,12 +10,14 @@ import {
   fetchPublicWanInfo,
   getWindowsNicStats,
   getModemRuntimeStatus,
+  readHuaweiStations,
   syncHuaweiLiveData,
   connectHuaweiModem,
   disconnectHuaweiModem,
-  applyHuaweiMacBlock,
 } from './liveModem.js';
-import { syncPrimaryGatewayNode } from './nodeManager.js';
+import { syncPrimaryGatewayNode, blockManagedNodeMac, upsertAndConnectNode, syncAllSecondaryNodes, secondaryStationReaders } from './nodeManager.js';
+import { autoBindWaitingGuestPasses } from './guestManager.js';
+import { radioPassword } from './wifiSync.js';
 
 const MAX_HISTORY = 60;
 const sseClients = new Set();
@@ -27,6 +30,9 @@ const state = {
   lastAsicTotals: { rx: 0, tx: 0 },
   lastPingTs: 0,
   lastDevicePingTs: 0,
+  lastGuestPollTs: 0,
+  lastSecondaryPollTs: 0,
+  guestBlockRetries: new Map(),
   lastPingData: {
     cloudflareMs: 0,
     googleMs: 0,
@@ -73,17 +79,213 @@ async function pingActiveLanDevices(devices, localIp) {
   );
 }
 
-// Auto-unblock users whose Timed Pause has expired on Huawei Modem!
+// Auto-unblock users whose Timed Pause has expired on Modem + Extender!
 async function expirePausedDevices() {
-  const paused = db.prepare('SELECT id, name, mac_address, pause_until FROM devices WHERE pause_until IS NOT NULL').all();
+  const paused = db.prepare('SELECT id, name, mac_address, node_host, pause_until FROM devices WHERE pause_until IS NOT NULL').all();
   for (const d of paused) {
     const ts = Date.parse(d.pause_until);
     if (!Number.isNaN(ts) && ts <= Date.now()) {
       db.prepare('UPDATE devices SET pause_until = NULL, is_blocked = 0 WHERE id = ?').run(d.id);
-      await applyHuaweiMacBlock(d.mac_address, false, d.name).catch(() => {});
-      addAuditLog('users', 'Timed Pause Expired (Auto-Unblocked)', d.name, 'Removed Huawei MAC filter', 'success', 'system');
+      const node = d.node_host ? db.prepare('SELECT id FROM managed_nodes WHERE host = ?').get(d.node_host) : null;
+      await blockManagedNodeMac(node?.id || null, d.mac_address, false, d.name).catch(() => {});
+      addAuditLog('users', 'Timed Pause Expired (Auto-Unblocked)', d.name, 'Restored Wi-Fi access', 'success', 'system');
     }
   }
+}
+
+// Lightweight live Wi-Fi client poll while waiting for a QR Guest to join the network
+async function pollClientsForWaitingGuests() {
+  const waiting = db
+    .prepare(
+      `SELECT id, node_id FROM guest_passes
+       WHERE status IN ('ready', 'active')
+         AND (device_mac IS NULL OR device_mac = '')`
+    )
+    .all();
+  if (!waiting.length && (!approvalEnabled() || getModemRuntimeStatus().huaweiAdminSession.driver === 'huawei')) return;
+
+  const now = Date.now();
+  if (now - state.lastGuestPollTs < 4000) return;
+  state.lastGuestPollTs = now;
+
+  try {
+    const synced = await syncHuaweiLiveData().catch(() => null);
+    if (synced?.clients?.length) {
+      for (const c of synced.clients) {
+        if (!c.mac) continue;
+        const macUp = c.mac.toUpperCase();
+        const existing = db.prepare('SELECT id FROM devices WHERE UPPER(mac_address) = ?').get(macUp);
+        if (existing) {
+          db.prepare(
+            `UPDATE devices SET ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END, is_online = ?, last_seen = datetime('now') WHERE id = ?`
+          ).run(c.ip || '', c.ip || '', c.online ? 1 : 0, existing.id);
+        } else if (c.online) {
+          const autoName = c.hostname || `${c.bandLabel || 'Wi-Fi'} • .${(c.ip || '0').split('.').pop()}`;
+          db.prepare(
+            `INSERT INTO devices (name, hostname, huawei_domain, device_type, mac_address, ip_address, vendor, lan_port_number, connection_type, wifi_band, is_online)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+          ).run(
+            autoName,
+            c.hostname || '',
+            c.domain || '',
+            c.connectionType === 'lan' ? 'lan' : 'phone',
+            macUp,
+            c.ip || '',
+            c.vendor || 'Guest Client',
+            c.lanPortNumber ?? null,
+            c.connectionType || 'wifi',
+            c.bandLabel || 'Wi-Fi'
+          );
+        }
+      }
+    }
+
+    // If any waiting pass targets a secondary router/extender, sync that node's live client list too!
+    const primaryHost = getModemRuntimeStatus()?.huaweiAdminSession?.host || '';
+    const secondaryNodeIds = Array.from(new Set(waiting.map((w) => w.node_id).filter(Boolean)));
+    for (const nid of secondaryNodeIds) {
+      const node = db.prepare('SELECT * FROM managed_nodes WHERE id = ?').get(Number(nid));
+      if (node && node.host !== primaryHost && node.enc_password) {
+        await upsertAndConnectNode({
+          id: node.id,
+          name: node.name,
+          role: node.role,
+          host: node.host,
+          driver: node.driver,
+          username: node.username,
+        }).catch(() => {});
+      }
+    }
+
+    if (approvalEnabled()) await reconcileApproval();
+    else autoBindWaitingGuestPasses();
+  } catch {}
+}
+
+// Auto-block Guest Wi-Fi Code users on router hardware the exact moment their custom usage timer finishes!
+async function expireGuestPasses() {
+  const now = Date.now();
+  const activePasses = db
+    .prepare("SELECT * FROM guest_passes WHERE status = 'active' AND expires_at IS NOT NULL")
+    .all();
+
+  for (const g of activePasses) {
+    const exp = Date.parse(g.expires_at);
+    if (!Number.isNaN(exp) && exp <= now) {
+      // Catch any last-second QR guest before closing out an unbound pass
+      let targetPass = g;
+      if (!targetPass.device_mac) {
+        autoBindWaitingGuestPasses();
+        targetPass = db.prepare('SELECT * FROM guest_passes WHERE id = ?').get(g.id) || g;
+      }
+
+      db.prepare("UPDATE guest_passes SET status = 'expired' WHERE id = ?").run(targetPass.id);
+      let hw = { hardwareApplied: false, hardwareMessage: '' };
+      if (targetPass.device_mac) {
+        db.prepare(
+          "UPDATE devices SET is_blocked = 1, pause_until = NULL, notes = 'Blocked: Guest Time Ended' WHERE UPPER(mac_address) = UPPER(?)"
+        ).run(targetPass.device_mac);
+        hw = await blockManagedNodeMac(targetPass.node_id, targetPass.device_mac, true, targetPass.device_name || targetPass.label).catch(
+          () => ({ hardwareApplied: false, hardwareMessage: 'Retry scheduled' })
+        );
+        if (hw.hardwareApplied) {
+          db.prepare('UPDATE guest_passes SET auto_blocked = 1 WHERE id = ?').run(targetPass.id);
+          state.guestBlockRetries.delete(targetPass.id);
+        } else {
+          state.guestBlockRetries.set(targetPass.id, 1);
+        }
+      }
+      addAuditLog(
+        'guests',
+        'Guest Time Finished — Blocked from Wi-Fi',
+        `${targetPass.label} (#${targetPass.id})`,
+        targetPass.device_mac
+          ? `${hw.hardwareMessage || `Blocked ${targetPass.device_name || targetPass.device_mac}`} after ${targetPass.duration_minutes}m`
+          : `Expired after ${targetPass.duration_minutes}m`,
+        'warning',
+        'system'
+      );
+    }
+  }
+
+  // Retry hardware Wi-Fi block up to 3 times if a transient router error happened right at expiry
+  const pendingBlocks = db
+    .prepare("SELECT * FROM guest_passes WHERE status = 'expired' AND device_mac != '' AND auto_blocked = 0")
+    .all();
+  for (const g of pendingBlocks) {
+    const tries = state.guestBlockRetries.get(g.id) || 0;
+    if (tries >= 3) continue;
+    const hw = await blockManagedNodeMac(g.node_id, g.device_mac, true, g.device_name || g.label).catch(() => ({
+      hardwareApplied: false,
+    }));
+    if (hw.hardwareApplied) {
+      db.prepare('UPDATE guest_passes SET auto_blocked = 1 WHERE id = ?').run(g.id);
+      state.guestBlockRetries.delete(g.id);
+    } else {
+      state.guestBlockRetries.set(g.id, tries + 1);
+    }
+  }
+}
+
+export function buildUnlinkedTelemetrySnapshot() {
+  const raw = getModemRuntimeStatus();
+  const routerCfg = getSetting('router', {});
+  return {
+    timestamp: Date.now(),
+    source: 'unlinked',
+    wan: {
+      downMbps: 0,
+      upMbps: 0,
+      localPcDownMbps: 0,
+      localPcUpMbps: 0,
+      totalBytesReceived: 0,
+      totalBytesSent: 0,
+      pingMs: 0,
+      googlePingMs: 0,
+      gatewayPingMs: 0,
+      jitterMs: 0,
+      packetLossPct: 0,
+      stabilityGrade: '--',
+      connectionStatus: 'Unlinked',
+      gamingBoostActive: false,
+    },
+    system: {
+      cpuPct: null,
+      ramPct: null,
+      tempC: null,
+      opticRxDbm: null,
+      opticTxDbm: null,
+      opticBiasMa: null,
+      uptimeSec: 0,
+      onlineDevices: 0,
+      totalDevices: 0,
+      blockedDevices: 0,
+      limitedDevices: 0,
+      activeWifiCount: 0,
+    },
+    modemStatus: {
+      upnpConnected: false,
+      driver: raw.driver,
+      brandLabel: raw.brandLabel,
+      capabilities: raw.capabilities,
+      huaweiIdentity: raw.huaweiIdentity,
+      publicWan: null,
+      huaweiAdminSession: {
+        connected: false,
+        driver: raw.driver,
+        brandLabel: raw.brandLabel,
+        host: routerCfg.lan_ip || raw.huaweiAdminSession?.host || null,
+        username: null,
+        lastSyncAt: null,
+        lastError: raw.huaweiAdminSession?.lastError || null,
+        deviceInfo: null,
+        opticInfo: null,
+        clientCount: 0,
+      },
+    },
+    devices: {},
+    history: [],
+  };
 }
 
 export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = false } = {}) {
@@ -101,14 +303,9 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
 
   const prevRouter = getSetting('router', {});
 
-  // CRITICAL: If the PC switched to a DIFFERENT router/Wi-Fi network (gateway IP changed!),
+  // CRITICAL: If the PC switched to a DIFFERENT primary router/Wi-Fi network (gateway IP changed!),
   // clear stale devices, Wi-Fi radios, LAN states, and UPnP rules from the previous router!
-  const subnetPrefix = sys.gatewayIp && sys.gatewayIp.split('.').length === 4 ? sys.gatewayIp.split('.').slice(0, 3).join('.') + '.' : '';
-  const hasForeignSubnetDevs =
-    subnetPrefix &&
-    db.prepare("SELECT COUNT(*) AS c FROM devices WHERE ip_address != '' AND ip_address NOT LIKE ?").get(`${subnetPrefix}%`).c > 0;
-
-  if ((sys.gatewayIp && prevRouter.lan_ip && sys.gatewayIp !== prevRouter.lan_ip) || hasForeignSubnetDevs) {
+  if (sys.gatewayIp && prevRouter.lan_ip && sys.gatewayIp !== prevRouter.lan_ip) {
     db.prepare('DELETE FROM devices').run();
     db.prepare('DELETE FROM wifi_networks').run();
     db.prepare('DELETE FROM port_forwards').run();
@@ -161,7 +358,12 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
     upnpStats?.connectionStatus === 'Connected' ? 'up' : 'unknown'
   );
 
-  // Auto-reconnect saved router session ONLY if vault matches current gateway IP
+  if (fullSweep) {
+    setSetting('dismissed_macs', []);
+  }
+  const dismissedSet = new Set((approvalEnabled() ? [] : getSetting('dismissed_macs', []) || []).map((m) => String(m).toUpperCase()));
+
+  // Auto-reconnect saved router session ONLY if vault matches current gateway IP and has saved encrypted password
   let huaweiRuntime = getModemRuntimeStatus();
   if (!huaweiRuntime.huaweiAdminSession.connected && sys.gatewayIp) {
     const vaults = getSetting('modem_vaults', {});
@@ -170,15 +372,20 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
       vaults[sys.gatewayIp] ||
       (legacyVault && legacyVault.host === sys.gatewayIp ? legacyVault : null);
 
-    if (matchedVault && (matchedVault.encPassword || matchedVault.driver === 'universal')) {
-      const pass = matchedVault.encPassword ? decryptLocalSecret(matchedVault.encPassword) : '';
-      if (pass || matchedVault.driver === 'universal') {
+    if (matchedVault && matchedVault.encPassword) {
+      const pass = decryptLocalSecret(matchedVault.encPassword);
+      if (pass) {
         await connectHuaweiModem(sys.gatewayIp, matchedVault.username || 'admin', pass, {
           driver: matchedVault.driver || 'auto',
         }).catch(() => {});
         huaweiRuntime = getModemRuntimeStatus();
       }
     }
+  }
+
+  // STRICT MODEM-LINK GATE: If not signed in / linked to the modem, do not sync or expose devices, radios, or telemetry!
+  if (!huaweiRuntime.huaweiAdminSession.connected) {
+    return { router: { lan_ip: nextRouter.lan_ip, model: nextRouter.model }, discovered: [], upnpMappings: [], publicWan: null };
   }
 
   const huaweiMacSet = new Set();
@@ -192,8 +399,9 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
     // 1. Accurate Users from Huawei Main Router + live Wi-Fi STA RSSI/Link Speed!
     if (synced?.clients?.length) {
       for (const c of synced.clients) {
+        if (dismissedSet.has(String(c.mac || '').toUpperCase())) continue;
         huaweiMacSet.add(c.mac);
-        const existing = db.prepare('SELECT id, name FROM devices WHERE mac_address = ?').get(c.mac);
+        const existing = db.prepare('SELECT id, name, node_host, wifi_band, connection_type FROM devices WHERE mac_address = ?').get(c.mac);
         const autoName =
           c.ip === sys.localIp
             ? `${sys.hostname} (This PC)`
@@ -204,30 +412,59 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
             existing.name &&
             !existing.name.startsWith('Phone / Randomized MAC') &&
             !existing.name.startsWith('LAN Device') &&
-            !existing.name.includes('• .');
+            !existing.name.startsWith('ZTE ') &&
+            !existing.name.startsWith('Ext ') &&
+            !existing.name.includes('• .') &&
+            !/• [0-9A-F]{2}:[0-9A-F]{2}$/i.test(existing.name);
+          const isOwnedByExt = Boolean(existing.node_host && sys.gatewayIp && existing.node_host !== sys.gatewayIp);
+          // If an extender device roamed directly onto Huawei's own Wi-Fi, release its extender tag
+          const roamedToPrimaryWifi = isOwnedByExt && c.online && c.connectionType === 'wifi';
           db.prepare(`
             UPDATE devices SET
-              name = ?, hostname = ?, huawei_domain = ?, ip_address = ?, is_online = ?,
+              name = ?, hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+              huawei_domain = ?,
+              ip_address = CASE WHEN ? != '' AND ? != '0.0.0.0' THEN ? ELSE ip_address END,
+              is_online = ?,
               vendor = CASE WHEN ? != '' THEN ? ELSE vendor END,
-              connection_type = ?, wifi_band = ?, lan_port_number = ?,
-              rssi_dbm = ?, rx_rate_mbps = ?, tx_rate_mbps = ?, wifi_mode = ?,
+              connection_type = CASE WHEN ? THEN ? ELSE connection_type END,
+              wifi_band = CASE WHEN ? THEN ? ELSE wifi_band END,
+              lan_port_number = CASE WHEN ? THEN ? ELSE lan_port_number END,
+              rssi_dbm = CASE WHEN ? THEN ? ELSE rssi_dbm END,
+              rx_rate_mbps = CASE WHEN ? THEN ? ELSE rx_rate_mbps END,
+              tx_rate_mbps = CASE WHEN ? THEN ? ELSE tx_rate_mbps END,
+              wifi_mode = CASE WHEN ? THEN ? ELSE wifi_mode END,
+              node_host = CASE WHEN ? THEN ? ELSE node_host END,
+              node_label = CASE WHEN ? THEN '' ELSE node_label END,
               last_seen = datetime('now')
             WHERE id = ?
           `).run(
             keepCustom ? existing.name : autoName,
             c.hostname || '',
+            c.hostname || '',
             c.domain || '',
-            c.ip,
+            c.ip || '',
+            c.ip || '',
+            c.ip || '',
             c.online ? 1 : 0,
             c.vendor || '',
             c.vendor || '',
+            !isOwnedByExt || roamedToPrimaryWifi ? 1 : 0,
             c.connectionType,
+            !isOwnedByExt || roamedToPrimaryWifi ? 1 : 0,
             c.bandLabel,
+            !isOwnedByExt || roamedToPrimaryWifi ? 1 : 0,
             c.lanPortNumber,
+            !isOwnedByExt || roamedToPrimaryWifi ? 1 : 0,
             c.rssiDbm || 0,
+            !isOwnedByExt || roamedToPrimaryWifi ? 1 : 0,
             c.rxRateMbps || 0,
+            !isOwnedByExt || roamedToPrimaryWifi ? 1 : 0,
             c.txRateMbps || 0,
+            !isOwnedByExt || roamedToPrimaryWifi ? 1 : 0,
             c.wifiMode || '',
+            roamedToPrimaryWifi ? 1 : 0,
+            sys.gatewayIp || '',
+            roamedToPrimaryWifi ? 1 : 0,
             existing.id
           );
         } else {
@@ -276,6 +513,8 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
 
     // 3. Accurate Live 2.4GHz & 5GHz Wi-Fi Radios (Main9xrz_2.4G & Main9xrz_5G + real passwords + channels!)
     if (synced?.wifiRadios?.length) {
+      const saved = prevRouter.lan_ip === nextRouter.lan_ip && prevRouter.gateway_mac === nextRouter.gateway_mac
+        ? db.prepare('SELECT * FROM wifi_networks').all().map(readWifi) : [];
       db.prepare('DELETE FROM wifi_networks').run();
       const insWifi = db.prepare(`
         INSERT INTO wifi_networks (
@@ -287,7 +526,7 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
           w.instance,
           `${w.band} Wi-Fi`,
           w.ssid,
-          w.password || '',
+          encryptLocalSecret(radioPassword(w, saved)),
           w.band,
           w.security || 'WPA2/WPA3',
           w.hidden ? 1 : 0,
@@ -300,23 +539,26 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
       }
     }
 
-    // 4. Sync exact Huawei Blocked MACs (clear stale local block flags if removed on modem!)
-    const blockedMacs = new Set([
-      ...(synced?.macFilters || []).map((f) => f.mac),
-      ...(synced?.wlanMacFilters || []).map((f) => f.mac),
-    ]);
-    const currentDevs = db.prepare('SELECT id, mac_address, is_blocked FROM devices').all();
-    for (const d of currentDevs) {
-      const blockedOnModem = blockedMacs.has(d.mac_address) ? 1 : 0;
-      if (d.is_blocked !== blockedOnModem) {
-        db.prepare('UPDATE devices SET is_blocked = ? WHERE id = ?').run(blockedOnModem, d.id);
+    // 4. Sync exact Huawei Blocked MACs ONLY when driver is Huawei (on other modems, preserve OneWiFi's block state!)
+    if (huaweiRuntime.driver === 'huawei' && !approvalEnabled()) {
+      const blockedMacs = new Set([
+        ...(synced?.macFilters || []).map((f) => f.mac),
+        ...(synced?.wlanMacFilters || []).map((f) => f.mac),
+      ]);
+      const currentDevs = db.prepare('SELECT id, mac_address, is_blocked FROM devices').all();
+      for (const d of currentDevs) {
+        const blockedOnModem = blockedMacs.has(d.mac_address) ? 1 : 0;
+        if (d.is_blocked !== blockedOnModem) {
+          db.prepare('UPDATE devices SET is_blocked = ? WHERE id = ?').run(blockedOnModem, d.id);
+        }
       }
     }
   }
 
-  // Merge ARP hosts (never overwrite Huawei's richer hostname/band!)
+  // Merge ARP hosts (never overwrite Huawei's richer hostname/band or re-add dismissed MACs!)
   for (const host of lanScan.discovered) {
     if (host.isGateway) continue;
+    if (dismissedSet.has(String(host.mac || '').toUpperCase())) continue;
     const existing = db.prepare('SELECT id FROM devices WHERE mac_address = ?').get(host.mac);
     const displayName = host.isLocalPc
       ? `${host.hostname} (This PC)`
@@ -338,14 +580,16 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
     for (const m of upnpMappings) ins.run(m.name, m.protocol, m.ext_port, m.int_ip, m.int_port, m.enabled);
   }
 
-  const allDevs = db.prepare('SELECT * FROM devices').all();
-  await pingActiveLanDevices(allDevs, sys.localIp);
+  // Ensure devices without an extender owner are tagged to primary gateway
+  if (sys.gatewayIp) {
+    db.prepare("UPDATE devices SET node_host = ? WHERE node_host = ''").run(sys.gatewayIp);
+  }
 
   // Keep active gateway synced in Centralized Managed Nodes fleet (works even if it's an extender-only router!)
   const finalStatus = getModemRuntimeStatus();
   const cachedWifi = db
     .prepare('SELECT * FROM wifi_networks ORDER BY wlan_instance ASC, id ASC')
-    .all()
+    .all().map(readWifi)
     .map((w) => ({
       ...w,
       supported_fields: finalStatus.capabilities?.wifiFields,
@@ -358,12 +602,21 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
     connected: finalStatus.huaweiAdminSession.connected,
     username: finalStatus.huaweiAdminSession.username || '',
     wifiRadios: cachedWifi,
-    clientCount: allDevs.filter((d) => d.is_online).length,
+    clientCount: db.prepare('SELECT COUNT(*) AS c FROM devices WHERE is_online = 1 AND (node_host = ? OR node_host = ?)').get(sys.gatewayIp, '').c,
   });
+
+  // Automatically sync secondary wired extender modems on the same subnet (e.g. ZTE F670L at 192.168.100.2)!
+  await syncAllSecondaryNodes({
+    primaryGatewayIp: sys.gatewayIp,
+    primaryGatewayMac: gatewayHost?.mac || nextRouter.gateway_mac || '',
+  }).catch(() => {});
+
+  const allDevs = db.prepare('SELECT * FROM devices').all();
+  await pingActiveLanDevices(allDevs, sys.localIp);
 
   addAuditLog(
     'sync',
-    'Synced Main Router',
+    'Synced Main Router & Extenders',
     `${modelName} (${sys.gatewayIp})`,
     `${allDevs.filter((d) => d.is_online).length} online / ${allDevs.length} devices`,
     'success',
@@ -378,12 +631,127 @@ export async function pollRealTelemetryTick() {
   if (state.polling) return state.latest;
   state.polling = true;
   try {
+    const runtimeNow = getModemRuntimeStatus();
+    if (!runtimeNow.huaweiAdminSession.connected) {
+      const unlinkedSnap = buildUnlinkedTelemetrySnapshot();
+      state.latest = unlinkedSnap;
+      if (sseClients.size > 0) {
+        const payload = `data: ${JSON.stringify(unlinkedSnap)}\n\n`;
+        for (const client of sseClients) {
+          try {
+            client.write(payload);
+          } catch {
+            sseClients.delete(client);
+          }
+        }
+      }
+      return unlinkedSnap;
+    }
+
     await expirePausedDevices();
+    await pollClientsForWaitingGuests();
+    if (approvalEnabled()) {
+      db.prepare("UPDATE guest_passes SET status='expired' WHERE status='active' AND expires_at <= ?").run(new Date().toISOString());
+    } else await expireGuestPasses();
 
     const now = Date.now();
     const router = getSetting('router', {});
     const qos = getSetting('qos', {});
     const gatewayIp = router.lan_ip || '192.168.100.1';
+
+    // Periodically check for gateway/Wi-Fi switch + refresh primary gateway & linked secondary extenders every 15s
+    if (now - state.lastSecondaryPollTs >= 15000) {
+      state.lastSecondaryPollTs = now;
+      (async () => {
+        try {
+          const liveSys = await getSystemIpConfig().catch(() => null);
+          if (liveSys?.gatewayIp && liveSys.gatewayIp !== gatewayIp) {
+            await syncRealNetworkIntoDb({ fullSweep: true, triggerArp: true }).catch(() => {});
+            return;
+          }
+          const dismissedSet = new Set((approvalEnabled() ? [] : getSetting('dismissed_macs', []) || []).map((m) => String(m).toUpperCase()));
+          const hSync = await syncHuaweiLiveData({ triggerArp: false }).catch(() => null);
+          if (hSync?.clients?.length) {
+            for (const c of hSync.clients) {
+              if (!c.mac || dismissedSet.has(String(c.mac).toUpperCase())) continue;
+              const macUp = c.mac.toUpperCase();
+              const ex = db.prepare('SELECT id, name, node_host FROM devices WHERE UPPER(mac_address) = ?').get(macUp);
+              const autoName =
+                c.ip === router.local_pc_ip
+                  ? `${router.local_pc_name || c.hostname || 'This PC'} (This PC)`
+                  : c.hostname || `${c.bandLabel} • .${(c.ip || '0').split('.').pop()}`;
+              if (ex) {
+                const isGeneric =
+                  !ex.name ||
+                  ex.name.includes('• .') ||
+                  ex.name.startsWith('ZTE ') ||
+                  ex.name.startsWith('Ext ') ||
+                  ex.name.startsWith('LAN Device') ||
+                  /• [0-9A-F]{2}:[0-9A-F]{2}$/i.test(ex.name);
+                const isExtOwned = Boolean(ex.node_host && gatewayIp && ex.node_host !== gatewayIp);
+                const roamedToPrimaryWifi = isExtOwned && c.online && c.connectionType === 'wifi';
+                db.prepare(`
+                  UPDATE devices SET
+                    name = CASE WHEN ? THEN ? ELSE name END,
+                    hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+                    ip_address = CASE WHEN ? != '' AND ? != '0.0.0.0' THEN ? ELSE ip_address END,
+                    is_online = CASE WHEN ? THEN ? ELSE is_online END,
+                    connection_type = CASE WHEN ? THEN ? ELSE connection_type END,
+                    wifi_band = CASE WHEN ? THEN ? ELSE wifi_band END,
+                    node_host = CASE WHEN ? THEN ? ELSE node_host END,
+                    node_label = CASE WHEN ? THEN '' ELSE node_label END,
+                    last_seen = CASE WHEN ? THEN datetime('now') ELSE last_seen END
+                  WHERE id = ?
+                `).run(
+                  isGeneric && c.hostname ? 1 : 0,
+                  autoName,
+                  c.hostname || '',
+                  c.hostname || '',
+                  c.ip || '',
+                  c.ip || '',
+                  c.ip || '',
+                  !isExtOwned || roamedToPrimaryWifi ? 1 : 0,
+                  c.online ? 1 : 0,
+                  !isExtOwned || roamedToPrimaryWifi ? 1 : 0,
+                  c.connectionType,
+                  !isExtOwned || roamedToPrimaryWifi ? 1 : 0,
+                  c.bandLabel,
+                  roamedToPrimaryWifi ? 1 : 0,
+                  gatewayIp,
+                  roamedToPrimaryWifi ? 1 : 0,
+                  c.online ? 1 : 0,
+                  ex.id
+                );
+              } else if (c.online) {
+                db.prepare(`
+                  INSERT INTO devices (
+                    name, hostname, huawei_domain, device_type, mac_address, ip_address, vendor,
+                    lan_port_number, connection_type, wifi_band, node_host, is_online
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                `).run(
+                  autoName,
+                  c.hostname || '',
+                  c.domain || '',
+                  c.connectionType === 'lan' ? 'lan' : 'phone',
+                  macUp,
+                  c.ip && c.ip !== '0.0.0.0' ? c.ip : '',
+                  c.vendor || 'Huawei Client',
+                  c.lanPortNumber ?? null,
+                  c.connectionType || 'wifi',
+                  c.bandLabel || 'Wi-Fi',
+                  gatewayIp
+                );
+              }
+            }
+          }
+          await syncAllSecondaryNodes({
+            primaryGatewayIp: gatewayIp,
+            primaryGatewayMac: router.gateway_mac || '',
+          });
+          if (approvalEnabled()) await reconcileApproval();
+        } catch {}
+      })();
+    }
 
     const [upnp, asicTraffic, nicStats] = await Promise.all([
       pollUpnpWanStats(gatewayIp),
@@ -448,7 +816,7 @@ export async function pollRealTelemetryTick() {
     }
 
     const devices = db.prepare('SELECT * FROM devices').all();
-    const wifiNetworks = db.prepare('SELECT * FROM wifi_networks').all();
+    const wifiNetworks = db.prepare('SELECT enabled FROM wifi_networks').all();
 
     if (now - state.lastDevicePingTs >= 12000 && devices.length > 0) {
       state.lastDevicePingTs = now;
@@ -508,6 +876,7 @@ export async function pollRealTelemetryTick() {
     const optic = modemStatus.huaweiAdminSession.opticInfo;
 
     state.latest = {
+      approvalAlerts: approvalAlerts(),
       timestamp: now,
       source: asicTraffic ? 'live_huawei_asic' : upnp ? 'live_modem_upnp' : 'live_local_nic',
       wan: {
@@ -567,6 +936,9 @@ export function computeLiveSnapshot() {
 }
 
 export function getLatestTelemetry() {
+  if (!getModemRuntimeStatus().huaweiAdminSession.connected) {
+    return buildUnlinkedTelemetrySnapshot();
+  }
   if (!state.latest) {
     return {
       timestamp: Date.now(),
@@ -594,8 +966,23 @@ export function subscribeTelemetry(res) {
 }
 
 let timer = null;
+const scanningStations = new Set();
+function pollApprovalStations() {
+  if (!approvalEnabled()) return;
+  for (const { host, read } of [{ host: 'primary', read: readHuaweiStations }, ...secondaryStationReaders()]) {
+    if (scanningStations.has(host)) continue;
+    scanningStations.add(host);
+    read().then(recordStations)
+      .finally(() => scanningStations.delete(host))
+      .then(() => reconcileApproval())
+      .catch(err => console.error('Station scan:', err.message));
+  }
+}
+
 export function startTelemetryEngine() {
   if (timer) return;
+  startApprovalScheduler();
+  setInterval(pollApprovalStations, 2000);
   syncRealNetworkIntoDb({ fullSweep: false, triggerArp: false })
     .then(() => {
       // Immediately follow up with a fast background full subnet sweep so ALL connected Wi-Fi & LAN devices appear automatically!
@@ -608,5 +995,6 @@ export function startTelemetryEngine() {
     });
   timer = setInterval(() => {
     pollRealTelemetryTick().catch(() => {});
+    reconcileApproval().catch(err => console.error('Device approval:', err.message));
   }, 2500);
 }

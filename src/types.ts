@@ -119,6 +119,7 @@ export interface Device {
   tx_rate_mbps?: number;
   wifi_mode?: string;
   node_label?: string;
+  node_host?: string;
   is_online: number;
   is_blocked: number;
   pause_until: string | null;
@@ -191,6 +192,7 @@ export interface TelemetryPoint {
 }
 
 export interface TelemetrySnapshot {
+  approvalAlerts?: ApprovalAlerts;
   timestamp: number;
   source?: string;
   wan: {
@@ -263,7 +265,61 @@ export interface DiscoveredRouterNode {
   suggested_role: 'main_modem' | 'router' | 'extender';
 }
 
+export interface GuestPass {
+  id: number;
+  code: string;
+  label: string;
+  node_id?: number | null;
+  node_name?: string;
+  ssid: string;
+  wifi_password: string;
+  wifi_security: string;
+  qr_wifi_payload?: string;
+  code_only?: boolean;
+  auto_blocked?: boolean;
+  duration_minutes: number;
+  status: 'ready' | 'active' | 'expired';
+  device_id: number | null;
+  device_mac: string;
+  device_name: string;
+  activated_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+  remaining_seconds: number | null;
+}
+
+export interface ApprovalAlerts {
+  count: number;
+  latest: number;
+}
+
+export interface AccessRule {
+  group?: 'waiting' | 'approved' | 'blocked' | null;
+  revision?: string;
+  changedAt?: number;
+  attempts?: number;
+  mode: 'protected' | 'pending' | 'trusted' | 'temporary' | 'blocked' | 'release';
+  pending?: boolean;
+  failed?: string[];
+  until?: string;
+  manual?: boolean;
+  managed?: boolean;
+}
+
 export interface BootstrapPayload {
+  approval?: {
+    alerts?: ApprovalAlerts;
+    savedIds?: number[];
+    history?: AuditLog[];
+    serverTime?: number;
+    clockOffset?: number;
+    enabled: boolean;
+    local: boolean;
+    rules: Record<number, AccessRule>;
+    portal?: boolean;
+    portalAvailable?: boolean;
+    portalOrigin?: string;
+  };
   router: RouterSettings;
   qos: QosSettings;
   dns: { primary_dns: string; secondary_dns: string };
@@ -273,6 +329,7 @@ export interface BootstrapPayload {
   lanPorts: LanPort[];
   wifiNetworks: WifiRadio[];
   portForwards: PortForward[];
+  guestPasses?: GuestPass[];
   auditLogs: AuditLog[];
   telemetry: TelemetrySnapshot;
 }

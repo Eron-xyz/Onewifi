@@ -1,6 +1,6 @@
 {
   "name": "onewifi-router-manager",
-  "version": "1.0.0",
+  "version": "1.5.0",
   "description": "OneWiFi Centralized Modem & LAN Extender Router Management Suite",
   "private": true,
   "type": "module",
@@ -8,11 +8,12 @@
     "dev": "concurrently -n API,UI -c cyan,magenta \"node --watch server/index.js\" \"vite\"",
     "dev:server": "node --watch server/index.js",
     "dev:client": "vite",
-    "pack:agent": "node scripts/pack-agent.mjs",
-    "build": "node scripts/pack-agent.mjs && vite build",
+    "pack:agent": "npm run build",
+    "build": "vite build --configLoader runner && node scripts/pack-agent.mjs",
     "android:sync": "npm run build && npx cap sync android",
     "start": "node server/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
+    "test": "node --test tests/onewifi.test.js tests/controller.test.js"
   },
   "dependencies": {
     "@capacitor/android": "^8.6.2",
@@ -30,6 +31,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "concurrently": "^9.1.2",
+    "esbuild": "^0.25.12",
     "postcss": "^8.5.1",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3",

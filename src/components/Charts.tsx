@@ -2,14 +2,16 @@ import React from 'react';
 import type { TelemetryPoint } from '../types';
 
 function formatRateLabel(mbps: number): string {
-  if (mbps < 1) return `${Math.round(mbps * 1000)}K`;
-  return `${mbps < 10 ? mbps.toFixed(1) : Math.round(mbps)}M`;
+  if (!mbps) return '0';
+  if (mbps < 1) return `${Math.round(mbps * 1000)} kbps`;
+  return `${mbps < 10 ? mbps.toFixed(1) : Math.round(mbps)} Mbps`;
 }
 
 export const BandwidthChart: React.FC<{ history: TelemetryPoint[] }> = ({ history }) => {
-  const width = 560;
-  const height = 160;
-  const pad = { top: 14, right: 12, bottom: 22, left: 44 };
+  // Compact 420-wide coordinate system so axis typography stays crisp & legible on 360px-430px phones
+  const width = 420;
+  const height = 152;
+  const pad = { top: 14, right: 10, bottom: 24, left: 68 };
   const innerW = width - pad.left - pad.right;
   const innerH = height - pad.top - pad.bottom;
 
@@ -36,11 +38,11 @@ export const BandwidthChart: React.FC<{ history: TelemetryPoint[] }> = ({ histor
 
   return (
     <div className="w-full overflow-hidden">
-      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-32 sm:h-40 block">
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-auto block" role="img" aria-label="Download and upload activity over time">
         <defs>
           <linearGradient id="onyxDown" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.16" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0.0" />
+            <stop offset="0%" stopColor="#6ce5ca" stopOpacity="0.34" />
+            <stop offset="100%" stopColor="#6ce5ca" stopOpacity="0.0" />
           </linearGradient>
         </defs>
 
@@ -48,8 +50,8 @@ export const BandwidthChart: React.FC<{ history: TelemetryPoint[] }> = ({ histor
           const y = pad.top + innerH - lvl * innerH;
           return (
             <g key={lvl}>
-              <line x1={pad.left} y1={y} x2={width - pad.right} y2={y} stroke="#1d1d24" strokeDasharray="2 4" />
-              <text x={pad.left - 8} y={y + 3} textAnchor="end" className="fill-zinc-500 text-[10px] font-mono">
+              <line x1={pad.left} y1={y} x2={width - pad.right} y2={y} stroke="#334848" strokeDasharray="2 4" />
+              <text x={pad.left - 7} y={y + 4} textAnchor="end" className="fill-zinc-400 text-[11px] font-mono tabular-nums">
                 {formatRateLabel(peak * lvl)}
               </text>
             </g>
@@ -57,15 +59,15 @@ export const BandwidthChart: React.FC<{ history: TelemetryPoint[] }> = ({ histor
         })}
 
         <path d={toArea('downMbps')} fill="url(#onyxDown)" />
-        <path d={toPath('downMbps')} fill="none" stroke="#f4f4f5" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-        <path d={toPath('upMbps')} fill="none" stroke="#71717a" strokeWidth="1.4" strokeDasharray="3 3" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={toPath('downMbps')} fill="none" stroke="#6ce5ca" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={toPath('upMbps')} fill="none" stroke="#b5b5ff" strokeWidth="1.5" strokeDasharray="3 3" strokeLinecap="round" strokeLinejoin="round" />
 
         {points.length > 1 && (
           <>
-            <text x={pad.left} y={height - 3} className="fill-zinc-600 text-[10px] font-mono">
+            <text x={pad.left} y={height - 4} className="fill-zinc-400 text-[11px] font-mono tabular-nums">
               {points[0].label}
             </text>
-            <text x={width - pad.right} y={height - 3} textAnchor="end" className="fill-zinc-600 text-[10px] font-mono">
+            <text x={width - pad.right} y={height - 4} textAnchor="end" className="fill-zinc-400 text-[11px] font-mono tabular-nums">
               {points[points.length - 1].label}
             </text>
           </>
@@ -76,9 +78,9 @@ export const BandwidthChart: React.FC<{ history: TelemetryPoint[] }> = ({ histor
 };
 
 export const PingChart: React.FC<{ history: TelemetryPoint[] }> = ({ history }) => {
-  const width = 560;
-  const height = 160;
-  const pad = { top: 14, right: 12, bottom: 22, left: 44 };
+  const width = 420;
+  const height = 152;
+  const pad = { top: 14, right: 10, bottom: 24, left: 42 };
   const innerW = width - pad.left - pad.right;
   const innerH = height - pad.top - pad.bottom;
 
@@ -100,28 +102,28 @@ export const PingChart: React.FC<{ history: TelemetryPoint[] }> = ({ history }) 
 
   return (
     <div className="w-full overflow-hidden">
-      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-32 sm:h-40 block">
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-36 sm:h-40 block" role="img" aria-label="Internet latency and jitter chart">
         {[0, 0.5, 1].map((lvl) => {
           const y = pad.top + innerH - lvl * innerH;
           return (
             <g key={lvl}>
-              <line x1={pad.left} y1={y} x2={width - pad.right} y2={y} stroke="#1d1d24" strokeDasharray="2 4" />
-              <text x={pad.left - 8} y={y + 3} textAnchor="end" className="fill-zinc-500 text-[10px] font-mono">
+              <line x1={pad.left} y1={y} x2={width - pad.right} y2={y} stroke="#1f1f27" strokeDasharray="2 4" />
+              <text x={pad.left - 7} y={y + 4} textAnchor="end" className="fill-zinc-400 text-[11px] font-mono tabular-nums">
                 {Math.round(peak * lvl)}ms
               </text>
             </g>
           );
         })}
 
-        <path d={toPath('pingMs')} fill="none" stroke="#22c55e" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-        <path d={toPath('jitterMs')} fill="none" stroke="#71717a" strokeWidth="1.3" strokeDasharray="3 3" strokeLinecap="round" />
+        <path d={toPath('pingMs')} fill="none" stroke="#22c55e" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={toPath('jitterMs')} fill="none" stroke="#a1a1aa" strokeWidth="1.4" strokeDasharray="3 3" strokeLinecap="round" />
 
         {points.length > 1 && (
           <>
-            <text x={pad.left} y={height - 3} className="fill-zinc-600 text-[10px] font-mono">
+            <text x={pad.left} y={height - 4} className="fill-zinc-400 text-[11px] font-mono tabular-nums">
               {points[0].label}
             </text>
-            <text x={width - pad.right} y={height - 3} textAnchor="end" className="fill-zinc-600 text-[10px] font-mono">
+            <text x={width - pad.right} y={height - 4} textAnchor="end" className="fill-zinc-400 text-[11px] font-mono tabular-nums">
               {points[points.length - 1].label}
             </text>
           </>

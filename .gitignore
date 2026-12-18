@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.web-bundle/
 data/
 *.db
 *.db-journal
@@ -24,3 +25,10 @@ android/app/build/
 android/capacitor-cordova-android-plugins/build/
 android/app/src/main/assets/public/
 .github/workflows/
+
+android/app/src/main/assets/controller.js
+*.owifi
+.dev.vars
+.wrangler/
+
+.android-*.log

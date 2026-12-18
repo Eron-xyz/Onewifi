@@ -1,21 +1,38 @@
-import { db, encryptLocalSecret, decryptLocalSecret, addAuditLog } from './db.js';
+import { syncWifi } from './wifiSync.js';
+import { db, getSetting, setSetting, encryptLocalSecret, decryptLocalSecret, addAuditLog, readWifi } from './db.js';
 import {
   DRIVER_LABELS,
   detectDriverFromSignals,
   connectOpenWrt,
   syncOpenWrt,
   updateOpenWrtWifi,
+  blockOpenWrtMac,
   connectTenda,
   syncTenda,
   updateTendaWifi,
+  blockTendaMac,
+  rebootTenda,
   connectZte,
+  readZteStations,
+  syncZte,
+  updateZteWifi,
+  blockZteMac,
+  rebootZte,
+  rebootOpenWrt,
   connectUniversalRouter,
 } from './universalModems.js';
 import {
   getModemRuntimeStatus,
   connectHuaweiModem,
   updateHuaweiWifiRadio,
+  applyHuaweiMacBlock,
+  applyHuaweiReboot,
   syncHuaweiLiveData,
+  connectStandaloneHuawei,
+  syncStandaloneHuawei,
+  updateStandaloneHuaweiWifi,
+  blockStandaloneHuaweiMac,
+  rebootStandaloneHuawei,
 } from './liveModem.js';
 
 /**
@@ -24,13 +41,14 @@ import {
  * allowing per-node Wi-Fi SSID/password editing AND 1-click Wi-Fi sync across all nodes.
  */
 
-const nodeSessions = new Map(); // host -> { driver, token, cookies, connected, wifiRadios, clients }
+const nodeSessions = new Map(); // host -> { driver, token, cookies, meta, connected, wifiRadios, clients }
+const activeNodeWrites = new Set(); // hosts currently executing a live write (pause background polling)
 
 function serializeNodeRow(row) {
   const live = nodeSessions.get(row.host);
   let wifiRadios = [];
   try {
-    wifiRadios = JSON.parse(row.wifi_json || '[]');
+    wifiRadios = JSON.parse(row.wifi_json === '[]' ? '[]' : decryptLocalSecret(row.wifi_json) || '[]');
   } catch {}
   return {
     id: row.id,
@@ -78,6 +96,7 @@ export function syncPrimaryGatewayNode({ gatewayIp, model, driver, brandLabel, c
         client_count = ?,
         connected = ?,
         reachable = 1,
+        last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END,
         last_sync_at = datetime('now')
       WHERE id = ?
     `).run(
@@ -93,8 +112,9 @@ export function syncPrimaryGatewayNode({ gatewayIp, model, driver, brandLabel, c
       username || '',
       username || existing.username,
       wifiJson,
-      wifiJson,
+      encryptLocalSecret(wifiJson),
       clientCount || 0,
+      connected ? 1 : 0,
       connected ? 1 : 0,
       existing.id
     );
@@ -110,7 +130,7 @@ export function syncPrimaryGatewayNode({ gatewayIp, model, driver, brandLabel, c
       brandLabel || DRIVER_LABELS[driver] || 'Wi-Fi Router',
       model || 'Wi-Fi Router',
       username || '',
-      wifiJson,
+      encryptLocalSecret(wifiJson),
       clientCount || 0,
       connected ? 1 : 0
     );
@@ -179,7 +199,8 @@ export async function upsertAndConnectNode({ id, name, role = 'extender', host, 
   if (!cleanHost) throw new Error('Router / Extender IP address is required.');
 
   const primaryStatus = getModemRuntimeStatus();
-  const primaryGw = primaryStatus?.huaweiAdminSession?.host || '';
+  const routerCfg = getSetting('router', {});
+  const primaryGw = primaryStatus?.huaweiAdminSession?.host || routerCfg.lan_ip || '';
 
   // Probe target IP to detect brand/model if driver is auto
   const probed = await probeRouterAtIp(cleanHost);
@@ -196,6 +217,7 @@ export async function upsertAndConnectNode({ id, name, role = 'extender', host, 
   let wifiRadios = [];
   let clients = [];
 
+  const huaweiFieldCaps = { channel: true, width: true, txPower: true, hideSsid: true, wmm: true };
   if (chosenDriver === 'huawei') {
     if (!primaryGw || primaryGw === cleanHost) {
       connRes = await connectHuaweiModem(cleanHost, effectiveUser, effectivePass, { driver: 'huawei' });
@@ -215,13 +237,15 @@ export async function upsertAndConnectNode({ id, name, role = 'extender', host, 
           width_mhz: w.widthMhz || 'Auto',
           tx_power_pct: w.txPowerPct ?? 100,
           wmm_enabled: w.wmmEnabled ? 1 : 0,
+          supported_fields: huaweiFieldCaps,
         }));
         clients = s?.clients || [];
       }
     } else {
-      connRes = await connectHuaweiModem(cleanHost, effectiveUser, effectivePass, { driver: 'huawei' });
+      // Secondary/upstream Huawei router (e.g. 192.168.100.1 behind a cascaded router): use isolated cookies!
+      connRes = await connectStandaloneHuawei(cleanHost, effectiveUser, effectivePass);
       if (connRes.ok) {
-        const s = await syncHuaweiLiveData({ triggerArp: false }).catch(() => null);
+        const s = await syncStandaloneHuawei(cleanHost, connRes.cookies).catch(() => null);
         wifiRadios = (s?.wifiRadios || []).map((w) => ({
           id: w.instance,
           wlan_instance: w.instance,
@@ -236,6 +260,7 @@ export async function upsertAndConnectNode({ id, name, role = 'extender', host, 
           width_mhz: w.widthMhz || 'Auto',
           tx_power_pct: w.txPowerPct ?? 100,
           wmm_enabled: w.wmmEnabled ? 1 : 0,
+          supported_fields: huaweiFieldCaps,
         }));
         clients = s?.clients || [];
       }
@@ -285,7 +310,54 @@ export async function upsertAndConnectNode({ id, name, role = 'extender', host, 
       clients = ow.clients;
     }
   } else if (chosenDriver === 'zte') {
-    connRes = await connectZte(cleanHost, effectiveUser, effectivePass);
+    const cachedSess = !password ? nodeSessions.get(cleanHost) : null;
+    let zt = null;
+    if (cachedSess?.connected && cachedSess.driver === 'zte' && cachedSess.cookies) {
+      zt = await syncZte(cleanHost, cachedSess.cookies, cachedSess.token || 'zte_lua', {
+        primaryGatewayIp: primaryGw,
+        primaryGatewayMac: routerCfg.gateway_mac || '',
+      }).catch(() => ({ sessionExpired: true, clients: [], wifiRadios: [] }));
+      if (!zt?.sessionExpired && (zt?.wifiRadios?.length > 0 || zt?.clients?.length > 0)) {
+        connRes = {
+          ok: true,
+          cookies: cachedSess.cookies,
+          token: cachedSess.token || 'zte_lua',
+          meta: cachedSess.meta || {},
+          message: `Synced ZTE Fiber ONT (${cleanHost})`,
+        };
+      } else {
+        zt = null;
+      }
+    }
+    if (!zt) {
+      connRes = await connectZte(cleanHost, effectiveUser, effectivePass);
+      if (connRes.ok) {
+        zt = await syncZte(cleanHost, connRes.cookies, connRes.token || 'zte_lua', {
+          primaryGatewayIp: primaryGw,
+          primaryGatewayMac: routerCfg.gateway_mac || '',
+        });
+      }
+    }
+    if (connRes.ok && zt) {
+      wifiRadios = (zt.wifiRadios || []).map((w) => ({
+        id: w.instance,
+        wlan_instance: w.instance,
+        domain: w.domain,
+        name: `${w.band} Wi-Fi`,
+        ssid: w.ssid,
+        password: w.password || '',
+        band: w.band,
+        security: w.security || 'WPA2-PSK',
+        hidden: w.hidden ? 1 : 0,
+        enabled: w.enabled ? 1 : 0,
+        channel: w.channel || 0,
+        width_mhz: w.widthMhz || 'Auto',
+        tx_power_pct: w.txPowerPct ?? 100,
+        wmm_enabled: w.wmmEnabled ? 1 : 0,
+        supported_fields: w.supported_fields,
+      }));
+      clients = zt.clients || [];
+    }
   } else {
     connRes = await connectUniversalRouter(cleanHost, effectiveUser, effectivePass);
   }
@@ -293,7 +365,7 @@ export async function upsertAndConnectNode({ id, name, role = 'extender', host, 
   const encPass = effectivePass ? encryptLocalSecret(effectivePass) : existing?.enc_password || '';
   const rawName = String(name || existing?.name || model).trim();
   const nodeName = rawName.replace(/\s*[-|–—]?\s*(login\s*(screen|page)?|home)$/i, '').trim() || model;
-  const wifiJson = JSON.stringify(wifiRadios);
+  const wifiJson = encryptLocalSecret(JSON.stringify(wifiRadios));
 
   // If this node IS the primary gateway and connected successfully, keep primary liveModem session & vault aligned!
   if (connRes.ok && (!primaryGw || primaryGw === cleanHost) && chosenDriver !== 'huawei') {
@@ -347,36 +419,146 @@ export async function upsertAndConnectNode({ id, name, role = 'extender', host, 
     nodeSessions.set(cleanHost, {
       driver: chosenDriver,
       token: connRes.token || '',
+      meta: connRes.meta || {},
       cookies: connRes.cookies || {},
       connected: true,
       wifiRadios,
       clients,
     });
+
+    const isSecondaryExtender = Boolean(primaryGw && cleanHost !== primaryGw);
+    const seenExtMacs = new Set();
+    const dismissedSet = new Set((getSetting('admission')?.enabled ? [] : getSetting('dismissed_macs', []) || []).map((m) => String(m).toUpperCase()));
+    const nodeSsidNames = new Set((wifiRadios || []).map((w) => String(w.ssid || '').trim().toLowerCase()).filter(Boolean));
+
+    // Label the extender itself clearly if Huawei ARP listed it as "LAN Device (.2)"
+    if (isSecondaryExtender) {
+      db.prepare(`
+        UPDATE devices
+        SET name = ?, device_type = 'lan'
+        WHERE ip_address = ? AND (name LIKE 'LAN Device%' OR name LIKE 'LAN %• .%')
+      `).run(`${nodeName} (Extender)`, cleanHost);
+    }
+
     // Merge discovered clients from this router/extender into centralized users table!
     for (const c of clients) {
       if (!c.mac) continue;
-      const dev = db.prepare('SELECT id FROM devices WHERE mac_address = ?').get(c.mac);
+      const macUp = String(c.mac).toUpperCase();
+      if (dismissedSet.has(macUp)) continue;
+      seenExtMacs.add(macUp);
+      const macTail = macUp.split(':').slice(-2).join(':');
+      const autoLabel =
+        c.hostname ||
+        (c.ip && c.ip !== '0.0.0.0'
+          ? `${c.bandLabel || nodeName} • .${c.ip.split('.').pop()}`
+          : `${c.bandLabel || nodeName} • ${macTail}`);
+      const dev = db.prepare('SELECT * FROM devices WHERE UPPER(mac_address) = ?').get(macUp);
       if (dev) {
-        db.prepare(`UPDATE devices SET ip_address = CASE WHEN ? != '' THEN ? ELSE ip_address END, is_online = 1, node_label = ?, last_seen = datetime('now') WHERE id = ?`).run(
+        const isGeneric =
+          !dev.name ||
+          dev.name.includes('• .') ||
+          dev.name.includes('(.') ||
+          dev.name.startsWith('ZTE ') ||
+          dev.name.startsWith('Ext ') ||
+          dev.name.startsWith('Phone / Randomized MAC') ||
+          dev.name.startsWith('LAN Device');
+        const nextName = isGeneric ? c.hostname || autoLabel : dev.name;
+        db.prepare(`
+          UPDATE devices SET
+            name = ?,
+            hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+            ip_address = CASE WHEN ? != '' AND ? != '0.0.0.0' THEN ? ELSE ip_address END,
+            connection_type = CASE WHEN ? != '' THEN ? ELSE connection_type END,
+            wifi_band = CASE WHEN ? != '' THEN ? ELSE wifi_band END,
+            lan_port_number = COALESCE(?, lan_port_number),
+            rssi_dbm = CASE WHEN ? != 0 THEN ? ELSE rssi_dbm END,
+            rx_rate_mbps = CASE WHEN ? > 0 THEN ? ELSE rx_rate_mbps END,
+            tx_rate_mbps = CASE WHEN ? > 0 THEN ? ELSE tx_rate_mbps END,
+            wifi_mode = CASE WHEN ? != '' THEN ? ELSE wifi_mode END,
+            is_online = 1,
+            node_label = ?,
+            node_host = ?,
+            last_seen = datetime('now')
+          WHERE id = ?
+        `).run(
+          nextName,
+          c.hostname || '',
+          c.hostname || '',
           c.ip || '',
           c.ip || '',
+          c.ip || '',
+          c.connectionType || '',
+          c.connectionType || '',
+          c.bandLabel || '',
+          c.bandLabel || '',
+          c.lanPortNumber ?? null,
+          c.rssiDbm || 0,
+          c.rssiDbm || 0,
+          c.rxRateMbps || 0,
+          c.rxRateMbps || 0,
+          c.txRateMbps || 0,
+          c.txRateMbps || 0,
+          c.wifiMode || '',
+          c.wifiMode || '',
           nodeName,
+          cleanHost,
           dev.id
         );
       } else {
         db.prepare(`
-          INSERT INTO devices (name, hostname, mac_address, ip_address, vendor, connection_type, wifi_band, node_label, is_online)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+          INSERT INTO devices (
+            name, hostname, device_type, mac_address, ip_address, vendor,
+            lan_port_number, connection_type, wifi_band, rssi_dbm, rx_rate_mbps, tx_rate_mbps, wifi_mode,
+            node_label, node_host, is_online
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         `).run(
-          c.hostname || `${nodeName} • .${(c.ip || '0').split('.').pop()}`,
+          autoLabel,
           c.hostname || '',
-          c.mac,
-          c.ip || '',
+          c.connectionType === 'lan' ? 'lan' : 'phone',
+          macUp,
+          c.ip && c.ip !== '0.0.0.0' ? c.ip : '',
           c.vendor || brandLabel,
+          c.lanPortNumber ?? null,
           c.connectionType || 'wifi',
           c.bandLabel || 'Wi-Fi',
-          nodeName
+          c.rssiDbm || 0,
+          c.rxRateMbps || 0,
+          c.txRateMbps || 0,
+          c.wifiMode || '',
+          nodeName,
+          cleanHost
         );
+      }
+    }
+
+    // Handle devices previously connected to this extender that are no longer active on it:
+    // keep them under Ext Devices (marked offline) instead of moving offline ghosts to Main!
+    if (isSecondaryExtender) {
+      const prevExtDevs = db.prepare('SELECT id, mac_address, wifi_band, node_host FROM devices WHERE node_host = ?').all(cleanHost);
+      for (const pd of prevExtDevs) {
+        if (!seenExtMacs.has(String(pd.mac_address || '').toUpperCase())) {
+          const bandLow = String(pd.wifi_band || '').toLowerCase();
+          const stillExtBand =
+            bandLow.startsWith('ext') || Array.from(nodeSsidNames).some((s) => s && bandLow.startsWith(s));
+          if (stillExtBand) {
+            db.prepare('UPDATE devices SET is_online = 0 WHERE id = ?').run(pd.id);
+          } else {
+            db.prepare("UPDATE devices SET node_host = ?, node_label = '' WHERE id = ?").run(primaryGw, pd.id);
+          }
+        }
+      }
+
+      // Repair any previously orphaned extender-band device (e.g. "Ext (2.4 GHz)") stuck under primaryGw
+      const orphaned = db
+        .prepare("SELECT id, mac_address, wifi_band FROM devices WHERE node_host != ? AND (wifi_band LIKE 'Ext%' OR name LIKE 'ZTE %• .0')")
+        .all(cleanHost);
+      for (const o of orphaned) {
+        const macUp = String(o.mac_address || '').toUpperCase();
+        const bandLow = String(o.wifi_band || '').toLowerCase();
+        const matchesNode = bandLow.startsWith('ext') || Array.from(nodeSsidNames).some((s) => s && bandLow.startsWith(s));
+        if (matchesNode && !seenExtMacs.has(macUp)) {
+          db.prepare('UPDATE devices SET node_host = ?, node_label = ?, is_online = 0 WHERE id = ?').run(cleanHost, nodeName, o.id);
+        }
       }
     }
   }
@@ -390,103 +572,380 @@ export async function updateManagedNodeWifi(nodeId, updates) {
   const row = db.prepare('SELECT * FROM managed_nodes WHERE id = ?').get(Number(nodeId));
   if (!row) throw new Error('Router / Extender node not found');
 
-  let sess = nodeSessions.get(row.host);
-  if (!sess?.connected) {
-    const reconn = await upsertAndConnectNode({
-      id: row.id,
-      name: row.name,
-      role: row.role,
-      host: row.host,
-      driver: row.driver,
-      username: row.username,
-    });
-    if (!reconn.ok) return { hardwareApplied: false, hardwareMessage: `${row.name}: ${reconn.message}` };
-    sess = nodeSessions.get(row.host);
-  }
-
-  const inst = Number(updates.wlan_instance || updates.instance || 1);
-  let res = { hardwareApplied: false, hardwareMessage: `${row.name} (${row.brand_label}) does not support remote Wi-Fi API — open http://${row.host}.` };
-
-  if (row.driver === 'huawei') {
-    res = await updateHuaweiWifiRadio(inst, {
-      ssid: updates.ssid,
-      password: updates.password,
-      enabled: updates.enabled,
-      hidden: updates.hidden,
-      channel: updates.channel,
-      widthMhz: updates.width_mhz,
-      txPowerPct: updates.tx_power_pct,
-      wmmEnabled: updates.wmm_enabled,
-    });
-  } else if (row.driver === 'tenda') {
-    res = await updateTendaWifi(row.host, sess.cookies, inst >= 5, updates, sess.token);
-  } else if (row.driver === 'openwrt') {
-    const radio = (sess.wifiRadios || []).find((r) => r.wlan_instance === inst || r.id === inst);
-    if (radio?.domain) {
-      res = await updateOpenWrtWifi(row.host, sess.token, radio.domain, updates);
+  activeNodeWrites.add(row.host);
+  try {
+    let sess = nodeSessions.get(row.host);
+    if (!sess?.connected) {
+      const reconn = await upsertAndConnectNode({
+        id: row.id,
+        name: row.name,
+        role: row.role,
+        host: row.host,
+        driver: row.driver,
+        username: row.username,
+      });
+      if (!reconn.ok) return { hardwareApplied: false, hardwareMessage: `${row.name}: ${reconn.message}` };
+      sess = nodeSessions.get(row.host);
     }
-  }
 
-  if (res.hardwareApplied) {
-    // Re-sync this node so cached Wi-Fi list updates live
-    await upsertAndConnectNode({ id: row.id, name: row.name, role: row.role, host: row.host, driver: row.driver, username: row.username }).catch(() => {});
+    const inst = Number(updates.wlan_instance || updates.instance || 1);
+    let res = { hardwareApplied: false, hardwareMessage: `${row.name} (${row.brand_label}) does not support remote Wi-Fi API — open http://${row.host}.` };
+
+    if (row.driver === 'huawei') {
+      const primaryHost = getModemRuntimeStatus()?.huaweiAdminSession?.host || getSetting('router', {}).lan_ip || '';
+      if (!primaryHost || row.host === primaryHost) {
+        res = await updateHuaweiWifiRadio(inst, {
+          ssid: updates.ssid,
+          password: updates.password,
+          openNoPassword: updates.openNoPassword,
+          enabled: updates.enabled,
+          hidden: updates.hidden,
+          channel: updates.channel,
+          widthMhz: updates.width_mhz,
+          txPowerPct: updates.tx_power_pct,
+          wmmEnabled: updates.wmm_enabled,
+        });
+        if (res.hardwareApplied) {
+          const syncedWifi = getModemRuntimeStatus()?.huaweiAdminSession?.wifiRadios || [];
+          if (syncedWifi.length) {
+            db.prepare('DELETE FROM wifi_networks').run();
+            const ins = db.prepare(`
+              INSERT INTO wifi_networks (wlan_instance, name, ssid, password, band, security, hidden, enabled, channel, width_mhz, tx_power_pct, wmm_enabled)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `);
+            for (const w of syncedWifi) {
+              ins.run(w.instance, `${w.band} Wi-Fi`, w.ssid, encryptLocalSecret(w.password), w.band, w.security || 'WPA2/WPA3', w.hidden ? 1 : 0, w.enabled ? 1 : 0, w.channel || 0, w.widthMhz || 'Auto', w.txPowerPct ?? 100, w.wmmEnabled ? 1 : 0);
+            }
+            const latestRows = db
+              .prepare('SELECT * FROM wifi_networks ORDER BY wlan_instance ASC, id ASC')
+              .all().map(readWifi)
+              .map((w) => ({ ...w, supported_fields: { channel: true, width: true, txPower: true, hideSsid: true, wmm: true } }));
+            db.prepare("UPDATE managed_nodes SET wifi_json = ?, last_error = NULL, last_sync_at = datetime('now') WHERE id = ?").run(
+              encryptLocalSecret(JSON.stringify(latestRows)),
+              row.id
+            );
+          }
+        }
+      } else {
+        res = await updateStandaloneHuaweiWifi(row.host, sess.cookies, inst, updates);
+      }
+    } else if (row.driver === 'tenda') {
+      res = await updateTendaWifi(row.host, sess.cookies, inst >= 5, updates, sess.token);
+    } else if (row.driver === 'openwrt') {
+      const radio = (sess.wifiRadios || []).find((r) => r.wlan_instance === inst || r.id === inst);
+      if (radio?.domain) {
+        res = await updateOpenWrtWifi(row.host, sess.token, radio.domain, updates);
+      }
+    } else if (row.driver === 'zte') {
+      res = await updateZteWifi(row.host, sess.cookies, inst, updates, sess.meta || {});
+      if (!res.hardwareApplied && res.sessionExpired) {
+        // Fresh ZTE login & single automatic retry!
+        const pass = row.enc_password ? decryptLocalSecret(row.enc_password) : '';
+        const freshConn = await connectZte(row.host, row.username || 'admin', pass);
+        if (freshConn.ok) {
+          sess = { ...sess, cookies: freshConn.cookies, token: freshConn.token || 'zte_lua', meta: freshConn.meta || {}, connected: true };
+          nodeSessions.set(row.host, sess);
+          res = await updateZteWifi(row.host, sess.cookies, inst, updates, sess.meta || {});
+        }
+      }
+    }
+
+    if (res.hardwareApplied && row.driver !== 'huawei') {
+      await upsertAndConnectNode({ id: row.id, name: row.name, role: row.role, host: row.host, driver: row.driver, username: row.username }).catch(() => {});
+    }
+    addAuditLog('wifi', `Updated Wi-Fi on ${row.name}`, updates.ssid || row.host, res.hardwareMessage, res.hardwareApplied ? 'success' : 'warning');
+    return res;
+  } finally {
+    activeNodeWrites.delete(row.host);
   }
-  addAuditLog('wifi', `Updated Wi-Fi on ${row.name}`, updates.ssid || row.host, res.hardwareMessage, res.hardwareApplied ? 'success' : 'warning');
-  return res;
 }
 
-export async function syncWifiAcrossManagedNodes({ nodeIds = [], ssid = '', password = '', appendExtenderSuffix = false, hidden }) {
-  const allRows = db.prepare('SELECT * FROM managed_nodes').all();
-  const targets = nodeIds.length ? allRows.filter((r) => nodeIds.includes(r.id)) : allRows.filter((r) => r.connected === 1 || r.enc_password);
+export async function syncWifiAcrossManagedNodes(settings) {
+  const result = await syncWifi(listManagedNodes(), settings, updateManagedNodeWifi);
+  const details = settings.ssid ? 'SSID: ' + settings.ssid : 'Wi-Fi settings updated';
+  addAuditLog('wifi', 'Synced Wi-Fi Across Fleet', result.updatedCount + '/' + result.totalCount + ' routers', details, result.ok ? 'success' : 'warning');
+  return result;
+}
 
-  if (targets.length === 0) {
-    throw new Error('No linked routers or extenders selected. Connect at least one modem or extender first.');
+export function secondaryStationReaders() {
+  const readers = [];
+  for (const [host, session] of nodeSessions) {
+    if (session.connected && session.driver === 'zte' && !activeNodeWrites.has(host)) {
+      readers.push({ host, read: () => readZteStations(host, session.cookies) });
+    }
+  }
+  return readers;
+}
+
+export async function blockManagedNodeMac(nodeId, macAddress, shouldBlock, deviceName = '', retryHosts = null) {
+  const mac = String(macAddress || '').trim().toUpperCase();
+  if (!mac) return { hardwareApplied: false, hardwareMessage: 'Missing MAC address' };
+
+  const primaryHost = getModemRuntimeStatus()?.huaweiAdminSession?.host || '';
+  const strict = Array.isArray(retryHosts);
+  if (strict && !primaryHost) return { allApplied: false, failed: [] };
+  const retry = host => !retryHosts?.length || retryHosts.includes(host);
+  const primaryWrite = !retry(primaryHost) ? { hardwareApplied: true, verified: true } : applyHuaweiMacBlock(mac, shouldBlock, deviceName).catch(() => ({
+    hardwareApplied: false,
+    hardwareMessage: '',
+  }));
+
+  // Enforce MAC block/unblock across ALL linked secondary routers/extenders (e.g. 192.168.100.2)
+  // so blocked devices cannot jump between 192.168.100.1 and 192.168.100.2 SSIDs!
+  const secondaryRows = db
+    .prepare("SELECT * FROM managed_nodes WHERE host != ? AND (? OR connected = 1 OR enc_password != '') ORDER BY id ASC")
+    .all(primaryHost, Number(strict));
+  const targetRow = nodeId ? db.prepare('SELECT * FROM managed_nodes WHERE id = ?').get(Number(nodeId)) : null;
+  if (targetRow && targetRow.host !== primaryHost && !secondaryRows.some((r) => r.id === targetRow.id)) {
+    secondaryRows.push(targetRow);
   }
 
-  const results = [];
-  for (const node of targets) {
-    const nodeSsid = ssid
-      ? appendExtenderSuffix && node.role === 'extender'
-        ? `${ssid.trim()}_EXT`
-        : ssid.trim()
-      : undefined;
+  const failed = [];
+  for (const row of secondaryRows) {
+    if (!retry(row.host)) continue;
+    failed.push(row.host);
+    activeNodeWrites.add(row.host);
+    try {
+      let sess = nodeSessions.get(row.host);
+      if (!sess?.connected) {
+        const reconn = await upsertAndConnectNode({
+          id: row.id,
+          name: row.name,
+          role: row.role,
+          host: row.host,
+          driver: row.driver,
+          username: row.username,
+        }).catch(() => ({ ok: false }));
+        if (reconn.ok) sess = nodeSessions.get(row.host);
+      }
+      if (!sess?.connected) continue;
 
+      let nodeRes = { hardwareApplied: false, hardwareMessage: '' };
+      if (row.driver === 'tenda') {
+        nodeRes = await blockTendaMac(row.host, sess.cookies, mac, shouldBlock, sess.token, deviceName);
+      } else if (row.driver === 'openwrt') {
+        nodeRes = await blockOpenWrtMac(row.host, sess.token, mac, shouldBlock, sess.wifiRadios);
+      } else if (row.driver === 'huawei') {
+        nodeRes = await blockStandaloneHuaweiMac(row.host, sess.cookies, mac, shouldBlock, deviceName);
+      } else if (row.driver === 'zte') {
+        nodeRes = await blockZteMac(row.host, sess.cookies, mac, shouldBlock, sess.meta || {}, deviceName);
+        if (!nodeRes.hardwareApplied) {
+          const pass = row.enc_password ? decryptLocalSecret(row.enc_password) : '';
+          const freshConn = await connectZte(row.host, row.username || 'admin', pass).catch(() => ({ ok: false }));
+          if (freshConn.ok) {
+            sess = { ...sess, cookies: freshConn.cookies, token: freshConn.token || 'zte_lua', meta: freshConn.meta || {}, connected: true };
+            nodeSessions.set(row.host, sess);
+            nodeRes = await blockZteMac(row.host, sess.cookies, mac, shouldBlock, sess.meta || {}, deviceName);
+          }
+        }
+      }
+      if (strict ? nodeRes.verified : nodeRes.hardwareApplied) {
+        failed.pop();
+      }
+    } catch {
+      // Keep this router in the retry list even if another router succeeds.
+    } finally {
+      activeNodeWrites.delete(row.host);
+    }
+  }
+
+  const primaryRes = await primaryWrite;
+  if (!(strict ? primaryRes.verified : primaryRes.hardwareApplied)) failed.unshift(primaryHost || 'Main router');
+  for (const host of retryHosts || []) {
+    if (host !== primaryHost && !secondaryRows.some(r => r.host === host)) failed.push(host);
+  }
+  const allApplied = !failed.length;
+  return {
+    failed, allApplied, hardwareApplied: allApplied,
+    hardwareMessage: allApplied
+      ? (shouldBlock ? 'Blocked ' : 'Unblocked ') + (deviceName || mac) + ' on all linked routers.'
+      : 'Access change unconfirmed on ' + failed.join(', ') + '.',
+  };
+}
+
+export async function rebootManagedNode(nodeId) {
+  const row = db.prepare('SELECT * FROM managed_nodes WHERE id = ?').get(Number(nodeId));
+  if (!row) throw new Error('Router / Extender node not found');
+  const primaryHost = getModemRuntimeStatus()?.huaweiAdminSession?.host || '';
+  if (row.host === primaryHost) {
+    return applyHuaweiReboot();
+  }
+  activeNodeWrites.add(row.host);
+  try {
+    let sess = nodeSessions.get(row.host);
+    if (!sess?.connected) {
+      const reconn = await upsertAndConnectNode({
+        id: row.id,
+        name: row.name,
+        role: row.role,
+        host: row.host,
+        driver: row.driver,
+        username: row.username,
+      }).catch(() => ({ ok: false }));
+      if (reconn.ok) sess = nodeSessions.get(row.host);
+    }
+    if (!sess?.connected) {
+      return { hardwareApplied: false, hardwareMessage: `Sign in to ${row.name} (${row.host}) first to reboot.` };
+    }
+    if (row.driver === 'zte') {
+      let r = await rebootZte(row.host, sess.cookies, sess.meta || {});
+      if (!r.hardwareApplied) {
+        const pass = row.enc_password ? decryptLocalSecret(row.enc_password) : '';
+        const freshConn = await connectZte(row.host, row.username || 'admin', pass).catch(() => ({ ok: false }));
+        if (freshConn.ok) {
+          sess = { ...sess, cookies: freshConn.cookies, token: freshConn.token || 'zte_lua', meta: freshConn.meta || {}, connected: true };
+          nodeSessions.set(row.host, sess);
+          r = await rebootZte(row.host, sess.cookies, sess.meta || {});
+        }
+      }
+      return r;
+    }
+    if (row.driver === 'huawei') return rebootStandaloneHuawei(row.host, sess.cookies);
+    if (row.driver === 'tenda') return rebootTenda(row.host, sess.cookies, sess.token);
+    if (row.driver === 'openwrt') return rebootOpenWrt(row.host, sess.token);
+    return { hardwareApplied: false, hardwareMessage: `Open http://${row.host} to reboot ${row.name}.` };
+  } finally {
+    activeNodeWrites.delete(row.host);
+  }
+}
+
+// Auto-link & continuously sync all saved secondary extender modems on the active subnet (e.g. 192.168.100.2 alongside 192.168.100.1!)
+export async function syncAllSecondaryNodes({ primaryGatewayIp = '', primaryGatewayMac = '' } = {}) {
+  const gw = String(primaryGatewayIp || getSetting('router', {}).lan_ip || '').trim();
+  const subnet = gw && gw.split('.').length === 4 ? gw.split('.').slice(0, 3).join('.') + '.' : '';
+
+  // Clean up any legacy guest_modem role label
+  db.prepare("UPDATE managed_nodes SET role = 'extender' WHERE role = 'guest_modem'").run();
+
+  // Auto-register any saved secondary router in modem_vaults sharing the active subnet (e.g. 192.168.100.2)
+  const vaults = getSetting('modem_vaults', {}) || {};
+  for (const [vHost, v] of Object.entries(vaults)) {
+    if (!vHost || vHost === gw) continue;
+    if (subnet && !vHost.startsWith(subnet)) continue;
+    const exists = db.prepare('SELECT id FROM managed_nodes WHERE host = ?').get(vHost);
+    if (!exists && v?.encPassword) {
+      await upsertAndConnectNode({
+        host: vHost,
+        role: 'extender',
+        driver: v.driver && v.driver !== 'universal' ? v.driver : 'auto',
+        username: v.username || 'admin',
+        password: decryptLocalSecret(v.encPassword),
+      }).catch(() => {});
+    }
+  }
+
+  // Sync all secondary managed_nodes: same-subnet nodes always sync; cross-subnet nodes (e.g. cascaded 192.168.100.1 behind 192.168.0.1) sync if reachable, else mark offline cleanly!
+  const secondaryRows = db
+    .prepare('SELECT * FROM managed_nodes WHERE host != ? ORDER BY id ASC')
+    .all(gw);
+
+  const synced = [];
+  for (const row of secondaryRows) {
+    if (activeNodeWrites.has(row.host)) continue;
+    const sameSubnet = !subnet || row.host.startsWith(subnet);
+    if (!sameSubnet) {
+      const reachableCross = await probeRouterAtIp(row.host).catch(() => null);
+      if (!reachableCross) {
+        nodeSessions.delete(row.host);
+        db.prepare('UPDATE managed_nodes SET connected = 0, reachable = 0 WHERE id = ?').run(row.id);
+        continue;
+      }
+    }
+    if (!row.enc_password && !vaults[row.host]?.encPassword) continue;
+    const res = await upsertAndConnectNode({
+      id: row.id,
+      name: row.name,
+      role: row.role === 'main_modem' ? 'extender' : row.role,
+      host: row.host,
+      driver: row.driver === 'universal' ? 'auto' : row.driver,
+      username: row.username || vaults[row.host]?.username || 'admin',
+      password: row.enc_password ? '' : decryptLocalSecret(vaults[row.host]?.encPassword || ''),
+    }).catch(() => ({ ok: false }));
+    synced.push({ host: row.host, ok: Boolean(res?.ok) });
+  }
+  return synced;
+}
+
+// Boost TX Power & WMM across all linked secondary extenders (e.g. 192.168.100.2) alongside 192.168.100.1!
+export async function boostAllSecondaryNodes(enableBoost) {
+  const gw = String(getModemRuntimeStatus()?.huaweiAdminSession?.host || getSetting('router', {}).lan_ip || '').trim();
+  const rows = db.prepare('SELECT * FROM managed_nodes WHERE host != ? AND connected = 1').all(gw);
+  const results = [];
+  for (const row of rows) {
     let radios = [];
     try {
-      radios = JSON.parse(node.wifi_json || '[]');
+      radios = JSON.parse(row.wifi_json === '[]' ? '[]' : decryptLocalSecret(row.wifi_json) || '[]');
     } catch {}
-    const instances = radios.length ? radios.map((r) => r.wlan_instance || r.id || 1) : [1];
-
-    const perRadio = [];
-    for (const inst of instances) {
-      const bandSsid = nodeSsid
-        ? instances.length > 1 && inst >= 5 && !nodeSsid.endsWith('5G')
-          ? `${nodeSsid}_5G`
-          : nodeSsid
-        : undefined;
-      const r = await updateManagedNodeWifi(node.id, {
-        wlan_instance: inst,
-        ssid: bandSsid,
-        password: password && password.length >= 8 ? password : undefined,
-        hidden,
-      });
-      perRadio.push({ instance: inst, ...r });
+    const targets = radios.filter((r) => r.enabled === 1 || r.wlan_instance === 1);
+    const seenBands = new Set();
+    for (const r of targets) {
+      const bandKey = (r.wlan_instance || 1) >= 5 ? '5g' : '24g';
+      if (seenBands.has(bandKey)) continue;
+      seenBands.add(bandKey);
+      const out = await updateManagedNodeWifi(row.id, {
+        wlan_instance: r.wlan_instance || 1,
+        tx_power_pct: enableBoost ? 100 : 80,
+        wmm_enabled: true,
+      }).catch(() => ({ hardwareApplied: false }));
+      if (out.hardwareApplied) results.push(row.name);
     }
+  }
+  return Array.from(new Set(results));
+}
 
-    const ok = perRadio.some((x) => x.hardwareApplied);
-    results.push({
-      nodeId: node.id,
-      name: node.name,
-      host: node.host,
-      role: node.role,
-      ok,
-      message: perRadio.map((x) => x.hardwareMessage).join(' | '),
+export async function configureDedicatedGuestModem({
+  nodeId,
+  ssid = 'OneWiFi_Guest',
+  openNoPassword = true,
+  autoBlockUnverified = true,
+  applyToHardware = true,
+}) {
+  const row = nodeId
+    ? db.prepare('SELECT * FROM managed_nodes WHERE id = ?').get(Number(nodeId))
+    : db.prepare("SELECT * FROM managed_nodes ORDER BY CASE WHEN role = 'guest_modem' THEN 0 WHEN role = 'extender' THEN 1 WHEN role = 'router' THEN 2 ELSE 3 END, id ASC LIMIT 1").get();
+
+  if (!row) throw new Error('Add and sign in to your second Guest Modem / Router first.');
+
+  const cleanSsid = String(ssid || 'OneWiFi_Guest').trim() || 'OneWiFi_Guest';
+  let hw = { hardwareApplied: false, hardwareMessage: `Saved ${row.name} as Code-Only Guest Wi-Fi Modem.` };
+
+  // Mark role as guest_modem when it's a dedicated secondary router
+  const primaryHost = getModemRuntimeStatus()?.huaweiAdminSession?.host || '';
+  if (row.host !== primaryHost) {
+    db.prepare("UPDATE managed_nodes SET role = 'guest_modem' WHERE id = ?").run(row.id);
+  }
+
+  if (applyToHardware) {
+    hw = await updateManagedNodeWifi(row.id, {
+      wlan_instance: 1,
+      ssid: cleanSsid,
+      enabled: true,
+      hidden: false,
+      openNoPassword: Boolean(openNoPassword),
     });
   }
 
-  const okCount = results.filter((r) => r.ok).length;
-  addAuditLog('wifi', 'Synced Wi-Fi Across Fleet', `${okCount}/${results.length} routers`, ssid ? `SSID: ${ssid}` : 'Password updated', okCount > 0 ? 'success' : 'warning');
-  return { ok: okCount > 0, updatedCount: okCount, totalCount: results.length, results };
+  const config = {
+    enabled: true,
+    nodeId: row.id,
+    host: row.host,
+    name: row.name,
+    driver: row.driver,
+    ssid: cleanSsid,
+    codeOnly: true,
+    openNoPassword: Boolean(openNoPassword),
+    autoBlockUnverified: Boolean(autoBlockUnverified),
+    updatedAt: new Date().toISOString(),
+  };
+  setSetting('guest_modem', config);
+  addAuditLog(
+    'guests',
+    `Configured Guest Modem (${row.name})`,
+    `${cleanSsid} • ${openNoPassword ? 'Open / Code-Only' : 'Code + Wi-Fi'}`,
+    hw.hardwareMessage,
+    hw.hardwareApplied ? 'success' : 'info'
+  );
+  return { ok: true, guestModem: config, ...hw };
 }
 
 export function deleteManagedNode(nodeId) {

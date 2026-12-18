@@ -36,7 +36,11 @@ public class MainActivity extends BridgeActivity {
             if (content != null) {
                 content.setBackgroundColor(onyx);
                 ViewCompat.setOnApplyWindowInsetsListener(content, (v, insets) -> {
-                    Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+                    Insets bars = insets.getInsets(
+                            WindowInsetsCompat.Type.systemBars()
+                                    | WindowInsetsCompat.Type.displayCutout()
+                                    | WindowInsetsCompat.Type.ime()
+                    );
                     v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                     return insets;
                 });

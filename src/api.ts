@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { desktopApi, linkedHost, loadLink, setLinkToken } from './desktopLink';
 import { handleNativeApi, subscribeNativeTelemetry } from './nativeModem';
 import type { TelemetrySnapshot } from './types';
 
@@ -36,15 +37,23 @@ export function normalizeAgentUrl(raw: string): string {
   return trimmed;
 }
 
-export function getAgentUrl(): string {
-  if (isNativeApp()) return '';
-  if (typeof window === 'undefined') return '';
-  const params = new URLSearchParams(window.location.search);
-  const queryAgent = params.get('agent');
-  if (queryAgent) {
-    const normalized = normalizeAgentUrl(queryAgent);
-    if (normalized) localStorage.setItem(AGENT_URL_KEY, normalized);
+export function applyAgentLink() {
+  if (isNativeApp()) {
+    setStoredToken(null);
+    return;
   }
+  const url = new URL(window.location.href);
+  const target = normalizeAgentUrl(url.searchParams.get('agent') || '');
+  if (!target) return;
+  url.searchParams.delete('agent');
+  window.history.replaceState(window.history.state, '', url);
+  if (target !== getAgentUrl() && window.confirm('Connect OneWiFi to ' + target + '? Only connect to your own local agent.')) {
+    setAgentUrl(target);
+  }
+}
+
+export function getAgentUrl(): string {
+  if (isNativeApp() || typeof window === 'undefined') return '';
   const stored = localStorage.getItem(AGENT_URL_KEY);
   if (stored) return normalizeAgentUrl(stored);
   return isLocalOrigin() ? '' : DEFAULT_LOCAL_AGENT_URL;
@@ -52,6 +61,7 @@ export function getAgentUrl(): string {
 
 export function setAgentUrl(url: string) {
   const normalized = normalizeAgentUrl(url);
+  if (normalized !== getAgentUrl()) setStoredToken(null);
   if (normalized) localStorage.setItem(AGENT_URL_KEY, normalized);
   else localStorage.removeItem(AGENT_URL_KEY);
 }
@@ -61,18 +71,23 @@ export function getApiBase(): string {
   return agent ? `${agent}/api` : '/api';
 }
 
-export function getStreamUrl(token: string | null): string {
-  const base = `${getApiBase()}/telemetry/stream`;
-  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
-}
-
 export function getStoredToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  const legacy = localStorage.getItem(TOKEN_KEY);
+  if (legacy) setStoredToken(legacy);
+  if (isNativeApp() || sessionStorage.getItem(AGENT_URL_KEY) !== getAgentUrl()) return null;
+  return sessionStorage.getItem(TOKEN_KEY);
 }
 
 export function setStoredToken(token: string | null) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+  if (isNativeApp()) setLinkToken(token);
+  localStorage.removeItem(TOKEN_KEY);
+  if (token && !isNativeApp()) {
+    sessionStorage.setItem(AGENT_URL_KEY, getAgentUrl());
+    sessionStorage.setItem(TOKEN_KEY, token);
+  } else {
+    sessionStorage.removeItem(AGENT_URL_KEY);
+    sessionStorage.removeItem(TOKEN_KEY);
+  }
 }
 
 export async function checkAgentHealth(customUrl?: string): Promise<{ ok: boolean; service?: string; uptime?: number } | null> {
@@ -93,26 +108,69 @@ export function subscribeTelemetryStream(
   onSnapshot: (snap: TelemetrySnapshot) => void,
   onLiveChange: (live: boolean) => void
 ): () => void {
+  if (isNativeApp() && linkedHost()) {
+    let stopped = false;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const snap = await desktopApi<TelemetrySnapshot>('/telemetry/latest', {});
+        if (!stopped) onSnapshot(snap);
+      } catch {
+        if (!stopped) onLiveChange(false);
+      }
+      if (!stopped) timer = window.setTimeout(poll, 2500);
+    };
+    void poll();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }
   if (isNativeApp()) {
     return subscribeNativeTelemetry(onSnapshot, onLiveChange);
   }
   const token = getStoredToken();
-  const es = new EventSource(getStreamUrl(token));
-  es.onopen = () => onLiveChange(true);
-  es.onmessage = (ev) => {
+  const base = getApiBase();
+  const controller = new AbortController();
+  let retry: number | undefined;
+  async function connect() {
     try {
-      onSnapshot(JSON.parse(ev.data) as TelemetrySnapshot);
-    } catch {}
-  };
-  es.onerror = () => onLiveChange(false);
+      const res = await fetch(base + '/telemetry/stream', {
+        headers: token ? { Authorization: 'Bearer ' + token } : {},
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body || !res.headers.get('content-type')?.startsWith('text/event-stream')) return;
+      onLiveChange(true);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (!controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const lines = (buffer + decoder.decode(value, { stream: true })).split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (line.startsWith('data:')) onSnapshot(JSON.parse(line.slice(5)) as TelemetrySnapshot);
+        }
+      }
+    } catch {
+      // Reconnect after a dropped connection.
+    } finally {
+      if (!controller.signal.aborted) {
+        onLiveChange(false);
+        retry = window.setTimeout(connect, 3000);
+      }
+    }
+  }
+  void connect();
   return () => {
-    es.close();
+    controller.abort();
+    window.clearTimeout(retry);
     onLiveChange(false);
   };
 }
 
 export async function api<T = unknown>(path: string, options: RequestInit = {}): Promise<T> {
   if (isNativeApp()) {
+    await loadLink();
+    if (linkedHost()) return desktopApi<T>(path, options);
     return handleNativeApi<T>(path, options);
   }
 
@@ -127,6 +185,7 @@ export async function api<T = unknown>(path: string, options: RequestInit = {}):
   try {
     res = await fetch(`${getApiBase()}${path}`, {
       ...options,
+      redirect: 'error',
       headers,
     });
   } catch {

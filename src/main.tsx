@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { applyAgentLink } from './api';
 import './index.css';
 
 class RootErrorBoundary extends React.Component<
@@ -34,6 +35,7 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
+applyAgentLink();
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <RootErrorBoundary>

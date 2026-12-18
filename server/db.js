@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -10,34 +11,123 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
 const DB_PATH = path.join(DATA_DIR, 'onewifi.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 
 export const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
 
-const LOCAL_CIPHER_KEY = crypto
+db.exec('PRAGMA secure_delete = ON;');
+
+const keyFile = path.join(DATA_DIR, 'onewifi.key');
+let vaultKey;
+
+function protectKey(key, operation) {
+  if (process.platform !== 'win32') return key;
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName System.Security',
+    '$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())',
+    '$result = [Security.Cryptography.ProtectedData]::' + operation + '($bytes, $null, "CurrentUser")',
+    '[Console]::Write([Convert]::ToBase64String($result))',
+  ].join('; ');
+  const output = execFileSync(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], {
+    input: key.toString('base64'), windowsHide: true, encoding: 'utf8',
+  });
+  return Buffer.from(output, 'base64');
+}
+
+function loadKey(initial) {
+  if (!fs.existsSync(keyFile)) {
+    if (!initial) throw new Error('Missing data/onewifi.key. Restore the original key before starting OneWiFi.');
+    fs.writeFileSync(keyFile, protectKey(crypto.randomBytes(32), 'Protect'), { mode: 0o600, flag: 'wx' });
+  }
+  const key = protectKey(fs.readFileSync(keyFile), 'Unprotect');
+  if (key.length !== 32) throw new Error('Invalid OneWiFi vault key.');
+  return key;
+}
+
+const legacyKey = crypto
   .createHash('sha256')
   .update(`onewifi-local-vault-${os.hostname()}-${os.userInfo().username}`)
   .digest();
 
 export function encryptLocalSecret(plain) {
+  if (!plain) return '';
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', LOCAL_CIPHER_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', vaultKey, iv);
   const enc = Buffer.concat([cipher.update(String(plain), 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+  return `v2:${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+}
+
+function decrypt(stored, key) {
+  if (!/^[a-f0-9]{24}:[a-f0-9]{32}:(?:[a-f0-9]{2})*$/.test(stored)) throw new Error('Invalid vault record.');
+  const [iv, tag, data] = stored.split(':').map(part => Buffer.from(part, 'hex'));
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
 }
 
 export function decryptLocalSecret(stored) {
-  if (!stored || stored.split(':').length !== 3) return '';
+  if (!stored) return '';
+  if (!stored.startsWith('v2:')) throw new Error('Unknown vault format.');
+  return decrypt(stored.slice(3), vaultKey);
+}
+
+export function readWifi(row) {
+  return row && { ...row, password: decryptLocalSecret(row.password) };
+}
+
+export function guestCodeIndex(code) {
+  return crypto.createHmac('sha256', vaultKey).update('guest:' + code.toUpperCase()).digest('hex');
+}
+
+function migrateVault() {
+  db.exec('BEGIN IMMEDIATE');
   try {
-    const [ivHex, tagHex, dataHex] = stored.split(':');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', LOCAL_CIPHER_KEY, Buffer.from(ivHex, 'hex'));
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    return Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]).toString('utf8');
-  } catch {
-    return '';
+    const marker = getSetting('vault_check');
+    vaultKey = loadKey(!marker);
+    if (marker) {
+      if (decryptLocalSecret(marker) !== 'OneWiFi') throw new Error('Vault key mismatch.');
+    } else {
+      const upgrade = value => encryptLocalSecret(decrypt(value, legacyKey));
+      for (const [table, column] of [
+        ['wifi_networks', 'password'], ['managed_nodes', 'wifi_json'],
+        ['managed_nodes', 'enc_password'], ['guest_passes', 'wifi_password'],
+      ]) {
+        const rows = db.prepare('SELECT id, ' + column + ' AS value FROM ' + table + " WHERE " + column + " != ''").all();
+        const update = db.prepare('UPDATE ' + table + ' SET ' + column + ' = ? WHERE id = ?');
+        for (const { id, value } of rows) {
+          update.run(column === 'enc_password' ? upgrade(value) : encryptLocalSecret(value), id);
+        }
+      }
+      for (const name of ['modem_vault', 'modem_vaults']) {
+        const entries = getSetting(name);
+        if (!entries) continue;
+        for (const entry of name === 'modem_vault' ? [entries] : Object.values(entries)) {
+          if (entry?.encPassword) entry.encPassword = upgrade(entry.encPassword);
+        }
+        setSetting(name, entries);
+      }
+      const updateCode = db.prepare('UPDATE guest_passes SET code = ?, enc_code = ? WHERE id = ?');
+      for (const { id, code } of db.prepare('SELECT id, code FROM guest_passes').all()) {
+        updateCode.run(guestCodeIndex(code), encryptLocalSecret(code), id);
+        db.prepare("UPDATE devices SET notes = ? WHERE notes = ?").run('Guest Pass #' + id, 'Guest Code: ' + code);
+        db.prepare(`
+          UPDATE audit_logs SET action = replace(action, ?, ?), target = replace(target, ?, ?),
+            details = replace(details, ?, ?) WHERE category = 'guests'
+        `).run(code, '#' + id, code, '#' + id, code, '#' + id);
+      }
+      const token = db.prepare("SELECT value FROM settings WHERE key = 'token_secret'").get();
+      if (token) setSetting('token_secret', JSON.parse(token.value));
+      setSetting('vault_check', encryptLocalSecret('OneWiFi'));
+    }
+    db.exec('COMMIT');
+    if (!marker) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
   }
 }
 
@@ -166,6 +256,28 @@ export function initSchema() {
       last_sync_at TEXT,
       last_error TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS guest_passes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      label TEXT NOT NULL DEFAULT 'Guest',
+      node_id INTEGER,
+      node_name TEXT NOT NULL DEFAULT '',
+      ssid TEXT NOT NULL DEFAULT '',
+      wifi_password TEXT NOT NULL DEFAULT '',
+      wifi_security TEXT NOT NULL DEFAULT 'OPEN',
+      code_only INTEGER NOT NULL DEFAULT 1,
+      duration_minutes INTEGER NOT NULL DEFAULT 60,
+      status TEXT NOT NULL DEFAULT 'ready',
+      device_id INTEGER,
+      device_mac TEXT NOT NULL DEFAULT '',
+      device_name TEXT NOT NULL DEFAULT '',
+      activated_at TEXT,
+      expires_at TEXT,
+      baseline_macs TEXT NOT NULL DEFAULT '[]',
+      auto_blocked INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe migration for live device columns
@@ -177,17 +289,36 @@ export function initSchema() {
     ['tx_rate_mbps', 'INTEGER NOT NULL DEFAULT 0'],
     ['wifi_mode', "TEXT NOT NULL DEFAULT ''"],
     ['node_label', "TEXT NOT NULL DEFAULT ''"],
+    ['node_host', "TEXT NOT NULL DEFAULT ''"],
   ];
   for (const [col, def] of migrations) {
     if (!devCols.includes(col)) {
       db.exec(`ALTER TABLE devices ADD COLUMN ${col} ${def};`);
     }
   }
+
+  // Safe migration for guest_passes code-only & dedicated guest modem columns
+  const gpCols = db.prepare('PRAGMA table_info(guest_passes)').all().map((c) => c.name);
+  const gpMigrations = [
+    ['enc_code', "TEXT NOT NULL DEFAULT ''"],
+    ['node_id', 'INTEGER'],
+    ['node_name', "TEXT NOT NULL DEFAULT ''"],
+    ['code_only', 'INTEGER NOT NULL DEFAULT 1'],
+    ['baseline_macs', "TEXT NOT NULL DEFAULT '[]'"],
+    ['auto_blocked', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [col, def] of gpMigrations) {
+    if (!gpCols.includes(col)) {
+      db.exec(`ALTER TABLE guest_passes ADD COLUMN ${col} ${def};`);
+    }
+  }
+  migrateVault();
 }
 
 export function getSetting(key, fallback = null) {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   if (!row) return fallback;
+  if (key === 'token_secret') return decryptLocalSecret(JSON.parse(row.value));
   try {
     return JSON.parse(row.value);
   } catch {
@@ -200,15 +331,15 @@ export function setSetting(key, value) {
     INSERT INTO settings (key, value, updated_at)
     VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
-  `).run(key, JSON.stringify(value));
+  `).run(key, JSON.stringify(key === 'token_secret' ? encryptLocalSecret(value) : value));
   return value;
 }
 
 export function addAuditLog(category, action, target = '', details = '', severity = 'info', actor = 'admin') {
-  db.prepare(`
+  return db.prepare(`
     INSERT INTO audit_logs (category, severity, actor, action, target, details)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(category, severity, actor, action, target, details);
+  `).run(category, severity, actor, action, target, details).lastInsertRowid;
 }
 
 export const CLEAN_SETTINGS = {
@@ -253,15 +384,18 @@ export const CLEAN_SETTINGS = {
 
 export function initCleanDatabase(forceReset = false) {
   if (forceReset) {
+    const requireLogin = Boolean(getSetting('router', {}).require_login);
     db.exec(`
       DELETE FROM devices;
       DELETE FROM lan_ports;
       DELETE FROM wifi_networks;
       DELETE FROM port_forwards;
+      DELETE FROM guest_passes;
       DELETE FROM audit_logs;
-      DELETE FROM settings;
-      DELETE FROM sqlite_sequence;
+      DELETE FROM settings WHERE key NOT IN ('token_secret', 'session_version', 'vault_check');
+      DELETE FROM sqlite_sequence WHERE name NOT IN ('admins', 'managed_nodes');
     `);
+    setSetting('router', { ...CLEAN_SETTINGS.router, require_login: requireLogin });
   }
 
   const adminCount = db.prepare('SELECT COUNT(*) as c FROM admins').get().c;
@@ -276,9 +410,6 @@ export function initCleanDatabase(forceReset = false) {
   for (const [k, v] of Object.entries(CLEAN_SETTINGS)) {
     if (!getSetting(k)) setSetting(k, v);
   }
-
-  db.exec('DROP TABLE IF EXISTS extenders;');
-  db.exec('DROP TABLE IF EXISTS user_profiles;');
 
   const portCount = db.prepare('SELECT COUNT(*) as c FROM lan_ports').get().c;
   if (portCount === 0) {

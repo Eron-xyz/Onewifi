@@ -1,10 +1,30 @@
 package com.onewifi.manager;
 
 import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.AtomicFile;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.FileOutputStream;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.RouteInfo;
 
 import com.getcapacitor.JSArray;
@@ -44,9 +64,159 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-@CapacitorPlugin(name = "OneWifiNative")
+@CapacitorPlugin(name = "OneWifiNative", permissions = {
+    @Permission(alias = "alerts", strings = {android.Manifest.permission.POST_NOTIFICATIONS})
+})
 public class OneWifiNativePlugin extends Plugin {
     private final ExecutorService executor = Executors.newCachedThreadPool();
+
+    private static final String STATE_KEY = "onewifi.state.v1";
+
+    @PluginMethod
+    public void approvalAlerts(PluginCall call) {
+        String action = call.getString("action", "status");
+        if ("start".equals(action)) {
+            if (Build.VERSION.SDK_INT >= 33 && getPermissionState("alerts") != PermissionState.GRANTED) {
+                requestPermissionForAlias("alerts", call, "startAlerts");
+            } else startAlerts(call);
+            return;
+        }
+        boolean stop = "stop".equals(action);
+        if (stop) getContext().stopService(new Intent(getContext(), ApprovalAlertService.class));
+        JSObject result = new JSObject();
+        result.put("running", !stop && ApprovalAlertService.running);
+        call.resolve(result);
+    }
+
+    @PermissionCallback
+    private void startAlerts(PluginCall call) {
+        if (!NotificationManagerCompat.from(getContext()).areNotificationsEnabled()) {
+            call.reject("Allow OneWiFi notifications in Android settings and try again.");
+            return;
+        }
+        try {
+            Intent intent = new Intent(getContext(), ApprovalAlertService.class)
+                .putExtra("host", call.getString("host"))
+                .putExtra("key", call.getString("key"))
+                .putExtra("token", call.getString("token", ""))
+                .putExtra("latest", call.getData().optLong("latest"));
+            ContextCompat.startForegroundService(getContext(), intent);
+            JSObject result = new JSObject();
+            result.put("running", true);
+            call.resolve(result);
+        } catch (RuntimeException e) {
+            call.reject("Open OneWiFi and enable alerts again.");
+        }
+    }
+
+    private SecretKey stateKey(PluginCall call, boolean create) throws Exception {
+        return stateKey("desktop".equals(call.getString("scope")) ? "onewifi.desktop.v1" : STATE_KEY, create);
+    }
+
+    static synchronized SecretKey stateKey(String alias, boolean create) throws Exception {
+        KeyStore keys = KeyStore.getInstance("AndroidKeyStore");
+        keys.load(null);
+        SecretKey key = (SecretKey) keys.getKey(alias, null);
+        if (key != null) return key;
+        if (!create) throw new IllegalStateException("Missing OneWiFi key");
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder(alias,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256).build());
+        return generator.generateKey();
+    }
+
+    private AtomicFile stateFile(PluginCall call) {
+        boolean link = "desktop".equals(call.getString("scope"));
+        return new AtomicFile(new File(getContext().getNoBackupFilesDir(), link ? "onewifi-desktop.v1" : "onewifi-state.v1"));
+    }
+
+    @PluginMethod
+    public synchronized void readSecureState(PluginCall call) {
+        try {
+            AtomicFile file = stateFile(call);
+            JSObject result = new JSObject();
+            if (file.getBaseFile().exists() || new File(file.getBaseFile() + ".bak").exists()) {
+                byte[] bytes = file.readFully();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, stateKey(call, false), new GCMParameterSpec(128, bytes, 0, 12));
+                result.put("value", new String(cipher.doFinal(bytes, 12, bytes.length - 12), StandardCharsets.UTF_8));
+            }
+            call.resolve(result);
+        } catch (Exception e) {
+            call.reject("Cannot unlock OneWiFi storage.");
+        }
+    }
+
+    @PluginMethod
+    public synchronized void writeSecureState(PluginCall call) {
+        AtomicFile file = stateFile(call);
+        FileOutputStream stream = null;
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, stateKey(call, !file.getBaseFile().exists()));
+            byte[] encrypted = cipher.doFinal(call.getString("value").getBytes(StandardCharsets.UTF_8));
+            if (cipher.getIV().length != 12) throw new IllegalStateException("Invalid IV");
+            stream = file.startWrite();
+            stream.write(cipher.getIV());
+            stream.write(encrypted);
+            file.finishWrite(stream);
+            call.resolve();
+        } catch (Exception e) {
+            if (stream != null) file.failWrite(stream);
+            call.reject("Cannot save OneWiFi storage.");
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        executor.shutdownNow();
+        super.handleOnDestroy();
+    }
+
+    @PluginMethod
+    public void findDesktop(PluginCall call) {
+        executor.execute(() -> {
+            try (DatagramSocket socket = new DatagramSocket()) {
+                ConnectivityManager cm = getContext().getSystemService(ConnectivityManager.class);
+                Network network = cm.getActiveNetwork();
+                NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    call.reject("Connect to home Wi-Fi to find your PC.");
+                    return;
+                }
+                network.bindSocket(socket);
+                socket.setBroadcast(true);
+                String nonce = java.util.UUID.randomUUID().toString().replace("-", "");
+                byte[] query = ("ONEWIFI? " + nonce).getBytes(StandardCharsets.UTF_8);
+                DatagramPacket probe = new DatagramPacket(query, query.length, InetAddress.getByName("255.255.255.255"), 4000);
+                Set<String> hosts = new HashSet<>();
+                for (int attempt = 0; attempt < 2 && hosts.isEmpty(); attempt++) {
+                    socket.send(probe);
+                    long end = android.os.SystemClock.elapsedRealtime() + 850;
+                    while (hosts.size() < 4) {
+                        int remaining = (int)(end - android.os.SystemClock.elapsedRealtime());
+                        if (remaining <= 0) break;
+                        socket.setSoTimeout(remaining);
+                        DatagramPacket reply = new DatagramPacket(new byte[64], 64);
+                        try { socket.receive(reply); }
+                        catch (java.net.SocketTimeoutException ignored) { break; }
+                        if (reply.getPort() == 4000 && reply.getAddress().isSiteLocalAddress() &&
+                            ("ONEWIFI! " + nonce).equals(new String(reply.getData(), 0, reply.getLength(), StandardCharsets.UTF_8))) {
+                            hosts.add(reply.getAddress().getHostAddress());
+                        }
+                    }
+                }
+                JSObject result = new JSObject();
+                result.put("hosts", new JSArray(new ArrayList<>(hosts)));
+                call.resolve(result);
+            } catch (Exception e) {
+                call.reject("Could not find your PC. Check home Wi-Fi or enter the PC address.");
+            }
+        });
+    }
 
     @PluginMethod
     public void httpRequest(PluginCall call) {
@@ -62,81 +232,23 @@ public class OneWifiNativePlugin extends Plugin {
             return;
         }
 
+        boolean desktop = urlStr.endsWith("/api/phone-request") || urlStr.endsWith("/api/phone-access");
         executor.execute(() -> {
-            HttpURLConnection conn = null;
             try {
-                URL url = new URL(urlStr);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod(method);
-                conn.setInstanceFollowRedirects(followRedirects);
-                conn.setConnectTimeout(timeoutMs);
-                conn.setReadTimeout(timeoutMs);
-                conn.setUseCaches(false);
-                conn.setRequestProperty("Connection", "close");
-
-                if (headersObj != null) {
-                    Iterator<String> keys = headersObj.keys();
-                    while (keys.hasNext()) {
-                        String key = keys.next();
-                        String val = headersObj.getString(key);
-                        if (val != null) {
-                            conn.setRequestProperty(key, val);
-                        }
+                Network network = null;
+                if (desktop) {
+                    ConnectivityManager cm = getContext().getSystemService(ConnectivityManager.class);
+                    network = cm.getActiveNetwork();
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                    if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        call.reject("Connect to home Wi-Fi to manage your PC.");
+                        return;
                     }
                 }
-
-                if (bodyStr != null && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
-                    conn.setDoOutput(true);
-                    byte[] outBytes = bodyStr.getBytes(StandardCharsets.UTF_8);
-                    conn.setFixedLengthStreamingMode(outBytes.length);
-                    try (OutputStream os = conn.getOutputStream()) {
-                        os.write(outBytes);
-                        os.flush();
-                    }
-                }
-
-                int status = conn.getResponseCode();
-                InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                String respBody = "";
-                if (is != null) {
-                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                    byte[] buf = new byte[4096];
-                    int read;
-                    while ((read = is.read(buf)) != -1) {
-                        baos.write(buf, 0, read);
-                    }
-                    is.close();
-                    respBody = baos.toString("UTF-8");
-                }
-
-                String location = conn.getHeaderField("Location");
-                if (location == null) location = "";
-                String serverHdr = conn.getHeaderField("Server");
-                if (serverHdr == null) serverHdr = "";
-
-                JSArray setCookies = new JSArray();
-                Map<String, List<String>> hdrs = conn.getHeaderFields();
-                if (hdrs != null) {
-                    for (Map.Entry<String, List<String>> entry : hdrs.entrySet()) {
-                        if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("Set-Cookie") && entry.getValue() != null) {
-                            for (String c : entry.getValue()) {
-                                setCookies.put(c);
-                            }
-                        }
-                    }
-                }
-
-                JSObject ret = new JSObject();
-                ret.put("status", status);
-                ret.put("ok", status >= 200 && status < 300);
-                ret.put("body", respBody);
-                ret.put("location", location);
-                ret.put("server", serverHdr);
-                ret.put("setCookies", setCookies);
-                call.resolve(ret);
+                call.resolve(request(network,urlStr,method,headersObj,bodyStr,followRedirects,timeoutMs));
             } catch (Exception ex) {
                 // Fallback for legacy embedded routers (e.g., Tenda 11N GoAhead-Webs) that emit LF-only HTTP headers
-                if (urlStr.startsWith("http://")) {
+                if (!desktop && urlStr.startsWith("http://")) {
                     try {
                         JSObject rawRet = rawSocketHttpRequest(urlStr, method, headersObj, bodyStr, timeoutMs);
                         call.resolve(rawRet);
@@ -145,10 +257,96 @@ public class OneWifiNativePlugin extends Plugin {
                     }
                 }
                 call.reject("HTTP failed: " + ex.getMessage());
-            } finally {
-                if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    static JSObject request(Network network, String urlStr, String method, JSObject headersObj,
+                            String bodyStr, boolean followRedirects, int timeoutMs) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) (network == null ? url.openConnection() : network.openConnection(url));
+            conn.setRequestMethod(method);
+            conn.setInstanceFollowRedirects(followRedirects);
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Connection", "close");
+
+            if (headersObj != null) {
+                Iterator<String> keys = headersObj.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    String val = headersObj.getString(key);
+                    if (val != null) {
+                        conn.setRequestProperty(key, val);
+                    }
+                }
+            }
+
+            if (bodyStr != null && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method))) {
+                conn.setDoOutput(true);
+                byte[] outBytes = bodyStr.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(outBytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(outBytes);
+                    os.flush();
+                }
+            }
+
+            int status = conn.getResponseCode();
+            InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String respBody = "";
+            if (is != null) {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int read;
+                while ((read = is.read(buf)) != -1) {
+                    if (network != null && baos.size()+read>2097152) throw new IOException("Response too large");
+                    baos.write(buf, 0, read);
+                }
+                is.close();
+                respBody = baos.toString("UTF-8");
+            }
+
+            String location = conn.getHeaderField("Location");
+            if (location == null) location = "";
+            String serverHdr = conn.getHeaderField("Server");
+            if (serverHdr == null) serverHdr = "";
+
+            JSArray setCookies = new JSArray();
+            Map<String, List<String>> hdrs = conn.getHeaderFields();
+            if (hdrs != null) {
+                for (Map.Entry<String, List<String>> entry : hdrs.entrySet()) {
+                    if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("Set-Cookie") && entry.getValue() != null) {
+                        for (String c : entry.getValue()) {
+                            setCookies.put(c);
+                        }
+                    }
+                }
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("status", status);
+            ret.put("ok", status >= 200 && status < 300);
+            ret.put("body", respBody);
+            ret.put("location", location);
+            ret.put("server", serverHdr);
+            ret.put("setCookies", setCookies);
+            return ret;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    @PluginMethod
+    public void agent(PluginCall call) {
+        try {
+            call.resolve(AgentService.command(getContext(),call.getData()));
+        } catch (Exception error) {
+            call.reject("Check home Wi-Fi and the agent settings, then retry.");
+        }
     }
 
     private JSObject rawSocketHttpRequest(String urlStr, String method, JSObject headersObj, String bodyStr, int timeoutMs) throws Exception {
@@ -481,13 +679,17 @@ public class OneWifiNativePlugin extends Plugin {
                 }
                 try {
                     latch.await(4500, TimeUnit.MILLISECONDS);
-                } catch (InterruptedException ignored) {
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    pool.shutdownNow();
                 }
-                pool.shutdownNow();
             }
 
             JSArray arr = new JSArray();
-            for (JSObject o : found) arr.put(o);
+            synchronized (found) {
+                for (JSObject o : found) arr.put(o);
+            }
             JSObject ret = new JSObject();
             ret.put("hosts", arr);
             call.resolve(ret);

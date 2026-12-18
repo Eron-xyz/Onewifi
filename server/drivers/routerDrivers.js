@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { db, getSetting } from '../db.js';
+import { db, getSetting, readWifi } from '../db.js';
 import { probePort } from '../networkTools.js';
 
 const execFileAsync = promisify(execFile);
@@ -14,7 +14,7 @@ function getSnapshot() {
     devices: db.prepare('SELECT * FROM devices').all(),
     lanPorts: db.prepare('SELECT * FROM lan_ports ORDER BY port_number').all(),
     extenders: db.prepare('SELECT * FROM extenders').all(),
-    wifi: db.prepare('SELECT * FROM wifi_networks').all(),
+    wifi: db.prepare('SELECT * FROM wifi_networks').all().map(readWifi),
     portForwards: db.prepare('SELECT * FROM port_forwards').all(),
   };
 }

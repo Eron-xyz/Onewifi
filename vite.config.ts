@@ -6,15 +6,19 @@ export default defineConfig({
   server: {
     port: 5173,
     host: true,
+    fs: {
+      deny: ['.env', '.env.*', '*.{crt,pem,key,keystore,jks,db,db-*}', '**/.git/**', '**/data/**', '**/keystore.properties'],
+    },
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:4000',
-        changeOrigin: true,
       },
     },
   },
   build: {
     outDir: 'dist',
+    // Users may have unpacked a running local agent under dist/downloads.
+    emptyOutDir: false,
     sourcemap: false,
   },
 });

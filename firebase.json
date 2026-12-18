@@ -3,6 +3,9 @@
     "public": "dist",
     "ignore": [
       "firebase.json",
+      "downloads/*/**",
+      "**/data/**",
+      "**/*.db*",
       "**/.*",
       "**/node_modules/**"
     ],

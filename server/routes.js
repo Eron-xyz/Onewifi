@@ -1,4 +1,7 @@
+import { approvalAlerts, approvalEnabled, approvalView, configureApproval, decideAccess, localAdmin } from './admission.js';
+import { pauseExpiry, portForward } from './validation.js';
 import express from 'express';
+import { phoneTransport, manageLink } from './phoneLink.js';
 import {
   db,
   getSetting,
@@ -7,6 +10,7 @@ import {
   initCleanDatabase,
   hashPassword,
   encryptLocalSecret,
+  readWifi,
 } from './db.js';
 import { authenticateUser, authMiddleware } from './auth.js';
 import {
@@ -23,15 +27,26 @@ import {
   upsertAndConnectNode,
   updateManagedNodeWifi,
   syncWifiAcrossManagedNodes,
+  blockManagedNodeMac,
+  rebootManagedNode,
+  boostAllSecondaryNodes,
   deleteManagedNode,
 } from './nodeManager.js';
+import {
+  listGuestPasses,
+  createGuestPasses,
+  redeemGuestCodeByClient,
+  activateOrBindGuestPass,
+  extendGuestPass,
+  revokeGuestPassNow,
+  deleteGuestPass,
+} from './guestManager.js';
 import {
   connectHuaweiModem,
   disconnectHuaweiModem,
   addUpnpPortMapping,
   deleteUpnpPortMapping,
   updateHuaweiWifiRadio,
-  applyHuaweiMacBlock,
   applyHuaweiDeleteUser,
   applyHuaweiLanPorts,
   applyHuaweiWifiLowPingBoost,
@@ -39,8 +54,21 @@ import {
   getModemRuntimeStatus,
 } from './liveModem.js';
 
+// Express 4 does not forward rejected promises from async handlers.
+function handleAsync(handler) {
+  return (req, res, next) => handler(req, res).catch(next);
+}
+
 export function createApiRouter() {
   const router = express.Router();
+  router.use(phoneTransport);
+
+  router.use((req, res, next) => {
+    if (approvalEnabled() && !req.linkedPhone && !localAdmin(req) && (!getSetting('router', {}).require_login || !getSetting('session_version'))) {
+      return res.status(403).json({ error: 'Approval mode is managed on the OneWiFi PC. Guests can use /guest.' });
+    }
+    next();
+  });
 
   router.get('/auth/status', (req, res) => {
     res.json({ requireLogin: Boolean(getSetting('router', {}).require_login) });
@@ -59,15 +87,17 @@ export function createApiRouter() {
       return res.status(400).json({ error: 'Password must be at least 6 characters' });
     }
     db.prepare('UPDATE admins SET password_hash = ? WHERE username = ?').run(hashPassword(String(newPassword)), req.user.username);
+    setSetting('session_version', getSetting('session_version', 0) + 1);
     res.json({ ok: true });
   });
 
   router.use(authMiddleware);
+  router.route('/phone-link').get(manageLink).post(manageLink).delete(manageLink);
 
   // ---- LIVE TELEMETRY SSE ----
   router.get('/telemetry/stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
     res.write(`data: ${JSON.stringify(getLatestTelemetry())}\n\n`);
@@ -92,26 +122,27 @@ export function createApiRouter() {
   const handleModemLogin = async (req, res) => {
     const { host, username = '', password = '', driver = 'auto', remember = true } = req.body || {};
     const driverKey = String(driver || 'auto').toLowerCase();
-    if (driverKey !== 'universal' && (!username || !password)) {
-      return res.status(400).json({ error: 'Modem username and password are required (or select Universal / UPnP Mode).' });
+    const effectiveUser = String(username || 'admin').trim() || 'admin';
+    if (!password) {
+      return res.status(400).json({ error: 'Modem admin password is required to sign in and link.' });
     }
     const routerCfg = getSetting('router', {});
     const targetHost = String(host || routerCfg.lan_ip || '192.168.100.1').trim();
-    const result = await connectHuaweiModem(targetHost, String(username), String(password), { driver: driverKey });
+    const result = await connectHuaweiModem(targetHost, effectiveUser, String(password), { driver: driverKey });
     if (result.ok) {
       if (remember) {
         const entry = {
           host: targetHost,
           driver: result.driver || driverKey,
-          username: String(username || 'admin'),
-          encPassword: password ? encryptLocalSecret(String(password)) : '',
+          username: effectiveUser,
+          encPassword: encryptLocalSecret(String(password)),
         };
         setSetting('modem_vault', entry);
         const vaults = getSetting('modem_vaults', {});
         vaults[targetHost] = entry;
         setSetting('modem_vaults', vaults);
       }
-      addAuditLog('modem', 'Connected Router', targetHost, `${result.driver || driverKey} (${username || 'UPnP'})`, 'success', req.user.username);
+      addAuditLog('modem', 'Connected Router', targetHost, `${result.driver || driverKey} (${effectiveUser})`, 'success', req.user.username);
       await syncRealNetworkIntoDb({ fullSweep: false, triggerArp: true });
       return res.json(result);
     }
@@ -119,45 +150,112 @@ export function createApiRouter() {
     return res.status(400).json(result);
   };
 
-  router.post('/modem/huawei-login', handleModemLogin);
-  router.post('/modem/connect', handleModemLogin);
+  router.post('/modem/huawei-login', handleAsync(handleModemLogin));
+  router.post('/modem/connect', handleAsync(handleModemLogin));
 
-  router.post('/modem/huawei-logout', (req, res) => {
+  const handleModemLogout = (req, res) => {
+    if (approvalEnabled()) return res.status(409).json({ error: 'Turn off device approval before unlinking the router.' });
     disconnectHuaweiModem();
     db.prepare("DELETE FROM settings WHERE key = 'modem_vault'").run();
-    addAuditLog('modem', 'Disconnected Router Session', '', '', 'info', req.user.username);
+    const routerCfg = getSetting('router', {});
+    if (routerCfg.lan_ip) {
+      const vaults = getSetting('modem_vaults', {});
+      delete vaults[routerCfg.lan_ip];
+      setSetting('modem_vaults', vaults);
+    }
+    db.prepare('DELETE FROM devices').run();
+    db.prepare('DELETE FROM wifi_networks').run();
+    db.prepare('DELETE FROM port_forwards').run();
+    db.prepare(`UPDATE lan_ports SET enabled = 1, link_status = 'unknown', link_speed_mbps = 0, duplex = 'auto', connected_label = 'Sync modem to read' WHERE port_number BETWEEN 1 AND 4`).run();
+    db.prepare('UPDATE managed_nodes SET connected = 0').run();
+    addAuditLog('modem', 'Disconnected Router Session', '', 'Cleared cached devices & telemetry', 'info', req.user.username);
     res.json({ ok: true });
-  });
-  router.post('/modem/disconnect', (req, res) => {
-    disconnectHuaweiModem();
-    db.prepare("DELETE FROM settings WHERE key = 'modem_vault'").run();
-    addAuditLog('modem', 'Disconnected Router Session', '', '', 'info', req.user.username);
-    res.json({ ok: true });
-  });
+  };
+  router.post('/modem/huawei-logout', handleModemLogout);
+  router.post('/modem/disconnect', handleModemLogout);
 
-  router.post('/router/reboot', async (req, res) => {
+  router.post('/router/reboot', handleAsync(async (req, res) => {
     const hw = await applyHuaweiReboot();
     addAuditLog('modem', 'Modem Reboot', getSetting('router', {}).lan_ip || '192.168.100.1', hw.hardwareMessage, hw.hardwareApplied ? 'warning' : 'info', req.user.username);
     res.json({ ok: hw.hardwareApplied, message: hw.hardwareMessage, hardwareApplied: hw.hardwareApplied });
-  });
+  }));
 
-  // ---- BOOTSTRAP ----
+  // ---- BOOTSTRAP (STRICT MODEM-LINK GATE!) ----
   router.get('/bootstrap', (req, res) => {
     const modemStatus = getModemRuntimeStatus();
+    const rawRouter = getSetting('router', {});
+    const isLinked = Boolean(modemStatus?.huaweiAdminSession?.connected);
+
+    if (!isLinked) {
+      return res.json({
+        router: {
+          name: rawRouter.name || 'Modem Not Linked',
+          model: rawRouter.model || 'Modem Not Linked',
+          firmware: '',
+          serial: '',
+          wan_ip: '',
+          public_ip: '',
+          isp: '',
+          isp_location: '',
+          lan_ip: rawRouter.lan_ip || '',
+          subnet_mask: '255.255.255.0',
+          gateway_mac: '',
+          local_pc_name: '',
+          local_pc_ip: '',
+          local_pc_mac: '',
+          local_adapter: '',
+          wan_down_mbps: 0,
+          wan_up_mbps: 0,
+          upnp_enabled: false,
+          require_login: Boolean(rawRouter.require_login),
+          uptime_sec: 0,
+          last_speed_test: null,
+        },
+        qos: getSetting('qos', {}),
+        dns: { primary_dns: '', secondary_dns: '' },
+        modemStatus: {
+          ...modemStatus,
+          upnpConnected: false,
+          publicWan: null,
+          huaweiAdminSession: {
+            ...modemStatus.huaweiAdminSession,
+            connected: false,
+            username: null,
+            deviceInfo: null,
+            opticInfo: null,
+            clientCount: 0,
+          },
+        },
+        nodes: [],
+        devices: [],
+        lanPorts: [],
+        wifiNetworks: [],
+        portForwards: [],
+        guestPasses: [],
+        auditLogs: [],
+        telemetry: getLatestTelemetry(),
+      });
+    }
+
     const devices = db.prepare('SELECT * FROM devices ORDER BY is_online DESC, is_blocked ASC, id ASC').all();
     const lanPorts = db.prepare('SELECT * FROM lan_ports ORDER BY port_number').all();
     const wifiNetworks = db
       .prepare('SELECT * FROM wifi_networks ORDER BY wlan_instance ASC, id ASC')
-      .all()
+      .all().map(readWifi)
       .map((w) => ({
         ...w,
         supported_fields: modemStatus.capabilities?.wifiFields,
       }));
     const portForwards = db.prepare('SELECT * FROM port_forwards ORDER BY id DESC').all();
+    const guestPasses = listGuestPasses();
     const auditLogs = db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100').all();
 
-    res.json({
-      router: getSetting('router', {}),
+    return res.json({
+      approval: {
+        ...approvalView(devices, req),
+        history: db.prepare("SELECT * FROM audit_logs WHERE category='access' OR (category='users' AND action='Device access changed') ORDER BY id DESC LIMIT 100").all(),
+      },
+      router: rawRouter,
       qos: getSetting('qos', {}),
       dns: getSetting('dns', {}),
       modemStatus,
@@ -166,9 +264,95 @@ export function createApiRouter() {
       lanPorts,
       wifiNetworks,
       portForwards,
+      guestPasses,
       auditLogs,
       telemetry: getLatestTelemetry(),
     });
+  });
+
+  router.get('/approval/alerts', (req, res) => res.json(approvalAlerts()));
+
+  router.post('/approval', handleAsync(async (req, res) => {
+    if (!localAdmin(req) && !req.linkedPhone) return res.status(403).json({ error: 'Link the phone from System on the OneWiFi PC.' });
+    const { enabled, trustedIds, id, mode, minutes, code } = req.body || {};
+    try {
+      if (enabled === true && !getModemRuntimeStatus().huaweiAdminSession.connected) throw Error('Connect the main router before enabling approval.');
+      if (enabled !== undefined) configureApproval(enabled, trustedIds, req.body.portal);
+      else {
+        const device = db.prepare('SELECT * FROM devices WHERE id=?').get(Number(id));
+        if (!device || !approvalEnabled()) throw Error('Select a device while approval mode is on.');
+        const expected = req.body.expected;
+        if (expected) {
+          if (typeof expected !== 'object') throw Error('Refresh the device list and try again.');
+          const current = approvalView([device], req).rules[device.id];
+          if (device.mac_address !== expected.mac || current.mode !== expected.mode || (current.until || null) !== expected.until ||
+              ('revision' in expected && expected.revision !== (current.revision || null))) {
+            return res.status(409).json({ error: 'Access changed on another screen. Refresh and review this device.' });
+          }
+        }
+        if (mode === 'code') await redeemGuestCodeByClient({ code, approvedDevice: device });
+        else decideAccess(device, mode, minutes, req.linkedPhone ? 'Android' : 'PC');
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  }));
+
+  // ---- GUEST WI-FI ACCESS CODES WITH CUSTOM TIME LIMITS ----
+  router.get('/guest-passes', (req, res) => {
+    if (!getModemRuntimeStatus().huaweiAdminSession.connected) {
+      return res.status(403).json({ error: 'Link your modem first to view guest access codes.' });
+    }
+    return res.json({ guestPasses: listGuestPasses() });
+  });
+
+  router.post('/guest-passes', async (req, res) => {
+    try {
+      if (!getModemRuntimeStatus().huaweiAdminSession.connected) {
+        return res.status(403).json({ error: 'Link your modem first before generating guest codes.' });
+      }
+      const created = await createGuestPasses(req.body || {});
+      computeLiveSnapshot();
+      res.status(201).json({ ok: true, created, guestPasses: listGuestPasses() });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  router.post('/guest-passes/:id/activate', async (req, res) => {
+    try {
+      const pass = await activateOrBindGuestPass(Number(req.params.id), req.body || {});
+      computeLiveSnapshot();
+      res.json({ ok: true, pass, guestPasses: listGuestPasses() });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  router.post('/guest-passes/:id/extend', async (req, res) => {
+    try {
+      const pass = await extendGuestPass(Number(req.params.id), req.body?.minutes || 30);
+      computeLiveSnapshot();
+      res.json({ ok: true, pass, guestPasses: listGuestPasses() });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  router.post('/guest-passes/:id/revoke', async (req, res) => {
+    try {
+      const out = await revokeGuestPassNow(Number(req.params.id));
+      computeLiveSnapshot();
+      res.json({ ok: true, ...out, guestPasses: listGuestPasses() });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  router.delete('/guest-passes/:id', (req, res) => {
+    deleteGuestPass(Number(req.params.id));
+    res.json({ ok: true, guestPasses: listGuestPasses() });
   });
 
   // ---- CENTRALIZED MULTI-NODE ROUTER & EXTENDER FLEET ----
@@ -229,32 +413,41 @@ export function createApiRouter() {
     }
   });
 
+  router.post('/nodes/:id/reboot', async (req, res) => {
+    try {
+      const r = await rebootManagedNode(Number(req.params.id));
+      addAuditLog('nodes', 'Rebooted Node', `Node #${req.params.id}`, r.hardwareMessage, r.hardwareApplied ? 'warning' : 'info', req.user.username);
+      res.json({ ok: r.hardwareApplied, message: r.hardwareMessage, hardwareApplied: r.hardwareApplied });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
   router.delete('/nodes/:id', (req, res) => {
     deleteManagedNode(Number(req.params.id));
     res.json({ ok: true, nodes: listManagedNodes() });
   });
 
   // ---- USERS: BLOCK, TIMED PAUSE, DELETE, RENAME, SPEED NOTE ----
-  router.patch('/devices/:id', async (req, res) => {
+  router.patch('/devices/:id', handleAsync(async (req, res) => {
     const id = Number(req.params.id);
     const existing = db.prepare('SELECT * FROM devices WHERE id = ?').get(id);
     if (!existing) return res.status(404).json({ error: 'User not found' });
 
     const b = req.body || {};
+    if (approvalEnabled() && (b.pause_minutes !== undefined || (b.is_blocked !== undefined && Boolean(b.is_blocked) !== Boolean(existing.is_blocked)) || (b.pause_until !== undefined && b.pause_until !== existing.pause_until))) {
+      return res.status(409).json({ error: 'Use Device approval to manage access.' });
+    }
     let nextBlocked = b.is_blocked !== undefined ? (b.is_blocked ? 1 : 0) : existing.is_blocked;
     let nextPauseUntil = b.pause_until !== undefined ? b.pause_until : existing.pause_until;
 
-    // Timed Pause enforces REAL Huawei MAC block until pauseMinutes expires!
-    let pauseChanged = false;
-    if (b.pause_minutes !== undefined) {
-      pauseChanged = true;
-      const mins = Number(b.pause_minutes);
-      if (mins > 0) {
-        nextPauseUntil = new Date(Date.now() + mins * 60000).toISOString();
-        nextBlocked = 1;
-      } else {
-        nextPauseUntil = null;
-        nextBlocked = 0;
+    const pauseChanged = b.pause_minutes !== undefined;
+    if (pauseChanged) {
+      try {
+        nextPauseUntil = pauseExpiry(b.pause_minutes);
+        nextBlocked = nextPauseUntil ? 1 : 0;
+      } catch (error) {
+        return res.status(400).json({ error: error.message });
       }
     }
 
@@ -276,11 +469,14 @@ export function createApiRouter() {
     let hw = { hardwareApplied: false, hardwareMessage: '' };
     const blockStateChanged = nextBlocked !== existing.is_blocked;
     if (blockStateChanged || pauseChanged) {
-      hw = await applyHuaweiMacBlock(existing.mac_address, nextBlocked === 1, next.name);
+      const ownerNode = existing.node_host
+        ? db.prepare('SELECT id FROM managed_nodes WHERE host = ?').get(existing.node_host)
+        : null;
+      hw = await blockManagedNodeMac(ownerNode?.id || null, existing.mac_address, nextBlocked === 1, next.name);
       if (pauseChanged && Number(b.pause_minutes) > 0 && hw.hardwareApplied) {
-        hw.hardwareMessage = `Paused ${next.name} for ${b.pause_minutes} min LIVE on Huawei Modem (auto-unblocks automatically)!`;
+        hw.hardwareMessage = `Paused ${next.name} for ${b.pause_minutes} min LIVE on router (auto-unblocks automatically)!`;
       } else if (pauseChanged && Number(b.pause_minutes) === 0 && hw.hardwareApplied) {
-        hw.hardwareMessage = `Resumed ${next.name} LIVE on Huawei Modem!`;
+        hw.hardwareMessage = `Resumed ${next.name} LIVE on router!`;
       }
     } else if (b.name !== undefined && next.name !== existing.name) {
       hw = { hardwareApplied: true, hardwareMessage: `Renamed user to "${next.name}".` };
@@ -303,30 +499,45 @@ export function createApiRouter() {
 
     computeLiveSnapshot();
     res.json({ ...db.prepare('SELECT * FROM devices WHERE id = ?').get(id), ...hw });
-  });
+  }));
 
-  router.delete('/devices/:id', async (req, res) => {
+  router.delete('/devices/:id', handleAsync(async (req, res) => {
+    if (approvalEnabled()) return res.status(409).json({ error: 'Disable approval before removing devices.' });
     const id = Number(req.params.id);
     const existing = db.prepare('SELECT * FROM devices WHERE id = ?').get(id);
     if (!existing) return res.status(404).json({ error: 'User not found' });
 
     const hw = await applyHuaweiDeleteUser(existing.huawei_domain, existing.mac_address);
+    if (existing.mac_address) {
+      const dismissed = getSetting('dismissed_macs', []) || [];
+      const macUp = existing.mac_address.toUpperCase();
+      if (!dismissed.includes(macUp)) {
+        setSetting('dismissed_macs', [...dismissed, macUp]);
+      }
+      const ownerNode = existing.node_host
+        ? db.prepare('SELECT id FROM managed_nodes WHERE host = ?').get(existing.node_host)
+        : null;
+      await blockManagedNodeMac(ownerNode?.id || null, existing.mac_address, true, existing.name).catch(() => {});
+    }
     db.prepare('DELETE FROM devices WHERE id = ?').run(id);
-    addAuditLog('users', 'Deleted User', `${existing.name} (${existing.mac_address})`, hw.hardwareMessage, 'info', req.user.username);
+    addAuditLog('users', 'Removed User', `${existing.name} (${existing.mac_address})`, hw.hardwareMessage, 'info', req.user.username);
     computeLiveSnapshot();
-    res.json({ ok: true, ...hw });
-  });
+    res.json({ ok: true, hardwareApplied: true, hardwareMessage: hw.hardwareMessage || `Removed ${existing.name}` });
+  }));
 
   // ---- LIVE VERIFIED HUAWEI WI-FI EDITING (2.4G & 5G) ----
-  router.patch('/wifi/:instance', async (req, res) => {
+  router.patch('/wifi/:instance', handleAsync(async (req, res) => {
     const inst = Number(req.params.instance);
-    const existing = db.prepare('SELECT * FROM wifi_networks WHERE wlan_instance = ? OR id = ?').get(inst, inst);
+    const existing = readWifi(db
+      .prepare('SELECT * FROM wifi_networks WHERE wlan_instance = ? OR id = ? ORDER BY CASE WHEN wlan_instance = ? THEN 0 ELSE 1 END LIMIT 1')
+      .get(inst, inst, inst));
     const targetInst = existing?.wlan_instance || inst;
     const b = req.body || {};
 
     const hw = await updateHuaweiWifiRadio(targetInst, {
       ssid: b.ssid,
       password: b.password,
+      openNoPassword: b.openNoPassword,
       enabled: b.enabled,
       hidden: b.hidden,
       channel: b.channel,
@@ -335,7 +546,7 @@ export function createApiRouter() {
       wmmEnabled: b.wmm_enabled,
     });
 
-    if (existing) {
+    if (existing && hw.hardwareApplied) {
       const vr = hw.verifiedRadio;
       db.prepare(`
         UPDATE wifi_networks SET
@@ -343,7 +554,7 @@ export function createApiRouter() {
         WHERE id=?
       `).run(
         vr?.ssid ?? (b.ssid !== undefined ? String(b.ssid).trim() : existing.ssid),
-        vr?.password || (b.password && String(b.password).length >= 8 ? String(b.password) : existing.password),
+        encryptLocalSecret(vr?.password || (b.password && String(b.password).length >= 8 ? String(b.password) : existing.password)),
         vr ? (vr.enabled ? 1 : 0) : b.enabled !== undefined ? (b.enabled ? 1 : 0) : existing.enabled,
         vr ? (vr.hidden ? 1 : 0) : b.hidden !== undefined ? (b.hidden ? 1 : 0) : existing.hidden,
         vr?.channel ?? (b.channel !== undefined ? Number(b.channel) : existing.channel),
@@ -359,10 +570,10 @@ export function createApiRouter() {
       if (routerCfg.lan_ip) {
         const latestRadios = db
           .prepare('SELECT * FROM wifi_networks ORDER BY wlan_instance ASC, id ASC')
-          .all()
+          .all().map(readWifi)
           .map((w) => ({ ...w, supported_fields: modemStatus.capabilities?.wifiFields }));
-        db.prepare('UPDATE managed_nodes SET wifi_json = ?, last_sync_at = datetime(\'now\') WHERE host = ?').run(
-          JSON.stringify(latestRadios),
+        db.prepare("UPDATE managed_nodes SET wifi_json = ?, last_error = NULL, last_sync_at = datetime('now') WHERE host = ?").run(
+          encryptLocalSecret(JSON.stringify(latestRadios)),
           routerCfg.lan_ip
         );
       }
@@ -371,11 +582,11 @@ export function createApiRouter() {
     addAuditLog('wifi', `Updated ${targetInst >= 5 ? '5 GHz' : '2.4 GHz'} Wi-Fi`, b.ssid || existing?.ssid || `Radio ${targetInst}`, hw.hardwareMessage, hw.hardwareApplied ? 'success' : 'warning', req.user.username);
     computeLiveSnapshot();
     const updated = db.prepare('SELECT * FROM wifi_networks WHERE wlan_instance = ? OR id = ?').get(targetInst, inst);
-    res.json({ radio: updated, hardwareApplied: hw.hardwareApplied, hardwareMessage: hw.hardwareMessage });
-  });
+    res.json({ radio: readWifi(updated), hardwareApplied: hw.hardwareApplied, hardwareMessage: hw.hardwareMessage, nodes: listManagedNodes() });
+  }));
 
   // ---- REAL HUAWEI WI-FI & LOW-PING BOOST ----
-  router.post('/boost/toggle', async (req, res) => {
+  router.post('/boost/toggle', handleAsync(async (req, res) => {
     const current = getSetting('qos', {});
     const enable = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !current.gaming_boost_enabled;
     const updated = {
@@ -390,60 +601,60 @@ export function createApiRouter() {
     if (hw.hardwareApplied) {
       db.prepare('UPDATE wifi_networks SET tx_power_pct = ?').run(enable ? 100 : 80);
     }
-    addAuditLog('boost', enable ? 'Wi-Fi & Low-Ping Boost ON' : 'Boost Balanced Mode', 'Huawei EG8041X7-10', hw.hardwareMessage, hw.hardwareApplied ? 'success' : 'warning', req.user.username);
+    const boostedExt = await boostAllSecondaryNodes(enable).catch(() => []);
+    const fullMsg =
+      boostedExt.length > 0
+        ? `${hw.hardwareMessage} Also tuned ${boostedExt.join(', ')} (${enable ? '100%' : '80%'} TX + WMM).`
+        : hw.hardwareMessage;
+    addAuditLog('boost', enable ? 'Wi-Fi & Low-Ping Boost ON' : 'Boost Balanced Mode', 'All Linked Routers', fullMsg, hw.hardwareApplied ? 'success' : 'warning', req.user.username);
     computeLiveSnapshot();
-    res.json({ qos: updated, ...hw });
-  });
+    res.json({ qos: updated, hardwareApplied: Boolean(hw.hardwareApplied || boostedExt.length > 0), hardwareMessage: fullMsg });
+  }));
 
   // ---- REAL HUAWEI LAN 1-4 PORT TOGGLE (EXACT lanport.asp FORMAT!) ----
-  router.patch('/lan-ports/:portNumber', async (req, res) => {
+  router.patch('/lan-ports/:portNumber', handleAsync(async (req, res) => {
     const portNumber = Number(req.params.portNumber);
     const existing = db.prepare('SELECT * FROM lan_ports WHERE port_number = ?').get(portNumber);
     if (!existing) return res.status(404).json({ error: 'Port not found' });
     const nextEnabled = req.body?.enabled !== undefined ? (req.body.enabled ? 1 : 0) : existing.enabled;
 
-    db.prepare('UPDATE lan_ports SET enabled = ? WHERE port_number = ?').run(nextEnabled, portNumber);
+    if (portNumber < 1 || portNumber > 4) return res.status(400).json({ error: 'Select a LAN port.' });
     const allPorts = db.prepare('SELECT port_number, enabled FROM lan_ports WHERE port_number BETWEEN 1 AND 4').all();
     const map = {};
     for (const p of allPorts) map[p.port_number] = p.enabled === 1;
 
+    map[portNumber] = Boolean(nextEnabled);
     const hw = await applyHuaweiLanPorts(map);
-    addAuditLog('lan', `LAN ${portNumber} ${nextEnabled ? 'Enabled' : 'Disabled'}`, 'Huawei Modem', hw.hardwareMessage, nextEnabled ? 'info' : 'warning', req.user.username);
+    if (hw.hardwareApplied) db.prepare('UPDATE lan_ports SET enabled = ? WHERE port_number = ?').run(nextEnabled, portNumber);
+    addAuditLog('lan', `LAN ${portNumber} ${nextEnabled ? 'Enabled' : 'Disabled'}`, 'Huawei Modem', hw.hardwareMessage, hw.hardwareApplied && nextEnabled ? 'info' : 'warning', req.user.username);
     res.json({ ...db.prepare('SELECT * FROM lan_ports WHERE port_number = ?').get(portNumber), ...hw });
-  });
+  }));
 
   // ---- LIVE UPNP PORT FORWARDS ----
-  router.post('/port-forwards', async (req, res) => {
-    const b = req.body || {};
-    if (!b.name || !b.ext_port || !b.int_ip) return res.status(400).json({ error: 'Name, port, and internal IP are required' });
-    const routerCfg = getSetting('router', {});
-    let appliedToModem = false;
-    if (/^\d+$/.test(String(b.ext_port).trim())) {
-      await addUpnpPortMapping(routerCfg.lan_ip, {
-        protocol: b.protocol || 'TCP',
-        extPort: Number(b.ext_port),
-        intIp: String(b.int_ip).trim(),
-        intPort: Number(b.int_port || b.ext_port),
-        description: b.name,
-      });
-      appliedToModem = true;
+  router.post('/port-forwards', handleAsync(async (req, res) => {
+    let rule;
+    try {
+      rule = portForward(req.body || {});
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
     }
-    const r = db.prepare(`INSERT INTO port_forwards (name, protocol, ext_port, int_ip, int_port, enabled, category) VALUES (?, ?, ?, ?, ?, 1, 'UPnP (Live Modem)')`).run(
-      b.name, b.protocol || 'TCP', String(b.ext_port), String(b.int_ip), String(b.int_port || b.ext_port)
-    );
-    addAuditLog('firewall', 'Added Live UPnP Port Forward', b.name, `${b.protocol || 'TCP'} ${b.ext_port} -> ${b.int_ip}`, 'success', req.user.username);
-    res.status(201).json({ ...db.prepare('SELECT * FROM port_forwards WHERE id = ?').get(r.lastInsertRowid), appliedToModem });
-  });
+    const { name, protocol, extPort, intIp, intPort } = rule;
+    await addUpnpPortMapping(getSetting('router', {}).lan_ip, { protocol, extPort, intIp, intPort, description: name });
+    const r = db.prepare("INSERT INTO port_forwards (name, protocol, ext_port, int_ip, int_port, enabled, category) VALUES (?, ?, ?, ?, ?, 1, 'UPnP (Live Modem)')")
+      .run(name, protocol, extPort, intIp, intPort);
+    addAuditLog('firewall', 'Added UPnP Port Forward', name, protocol + ' ' + extPort + ' -> ' + intIp, 'success', req.user.username);
+    res.status(201).json({ ...db.prepare('SELECT * FROM port_forwards WHERE id = ?').get(r.lastInsertRowid), appliedToModem: true });
+  }));
 
-  router.delete('/port-forwards/:id', async (req, res) => {
+  router.delete('/port-forwards/:id', handleAsync(async (req, res) => {
     const id = Number(req.params.id);
     const existing = db.prepare('SELECT * FROM port_forwards WHERE id = ?').get(id);
     if (existing && /^\d+$/.test(String(existing.ext_port).trim())) {
-      await deleteUpnpPortMapping(getSetting('router', {}).lan_ip, { protocol: existing.protocol, extPort: Number(existing.ext_port) }).catch(() => {});
+      await deleteUpnpPortMapping(getSetting('router', {}).lan_ip, { protocol: existing.protocol, extPort: Number(existing.ext_port) });
     }
     db.prepare('DELETE FROM port_forwards WHERE id = ?').run(id);
     res.json({ ok: true });
-  });
+  }));
 
   // ---- REAL SPEED, PING & DNS DIAGNOSTICS ----
   router.post('/tools/speed-test', async (req, res) => {
@@ -490,10 +701,16 @@ export function createApiRouter() {
     res.json({ ok: true });
   });
 
-  router.post('/system/factory-reset', async (req, res) => {
+  router.post('/system/factory-reset', handleAsync(async (req, res) => {
+    if (approvalEnabled()) return res.status(409).json({ error: 'Turn off device approval before resetting.' });
     initCleanDatabase(true);
     await syncRealNetworkIntoDb({ fullSweep: false }).catch(() => {});
     res.json({ ok: true });
+  }));
+
+  router.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    res.status(500).json({ error: 'OneWiFi could not complete the request. Check the router connection and try again.' });
   });
 
   return router;

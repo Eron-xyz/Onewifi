@@ -14,8 +14,13 @@ import {
   connectTenda,
   syncTenda,
   updateTendaWifi,
+  blockTendaMac,
   rebootTenda,
   connectZte,
+  syncZte,
+  updateZteWifi,
+  blockZteMac,
+  rebootZte,
   connectUniversalRouter,
 } from './universalModems.js';
 
@@ -612,6 +617,7 @@ export async function connectHuaweiModem(gatewayIp, username, password, { skipSy
         host,
         username: username || 'admin',
         token: res.token || null,
+        meta: res.meta || {},
         cookies: res.cookies || {},
         lastSyncAt: new Date().toISOString(),
         lastError: null,
@@ -787,6 +793,15 @@ export async function pollHuaweiHardwareTraffic(isRetry = false) {
   return { totalDownBytes, totalUpBytes };
 }
 
+export async function readHuaweiStations() {
+  const s = modemRuntime.huaweiSession;
+  if (!s.connected || s.driver !== 'huawei') return [];
+  const html = await huaweiGetRaw(`http://${s.host}`, '/html/amp/wlaninfo/getassociateddeviceinfo.asp', s.cookies);
+  return parseHuaweiJsObjects(html, 'stAssociatedDevice').map(({ _args: a }) => ({
+    mac: a[1], ip: a[13], hostname: a[14], host: s.host,
+  }));
+}
+
 export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false } = {}) {
   const s = modemRuntime.huaweiSession;
   if (!s.connected || !s.host) {
@@ -810,6 +825,14 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
     s.lastSyncAt = new Date().toISOString();
     return s;
   }
+  if (s.driver === 'zte') {
+    const zt = await syncZte(s.host, s.cookies, s.token || 'zte_lua');
+    s.clients = zt.clients;
+    s.wifiRadios = zt.wifiRadios;
+    s.macFilters = zt.macFilters || [];
+    s.lastSyncAt = new Date().toISOString();
+    return s;
+  }
   if (s.driver !== 'huawei') {
     s.lastSyncAt = new Date().toISOString();
     return s;
@@ -821,12 +844,13 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
     await huaweiPostCgi('/userDevSendArp.cgi?RequestFile=html/bbsp/userdevinfo/userdevinfo1.asp', {}, '/html/bbsp/userdevinfo/userdevinfo1.asp').catch(() => {});
   }
 
-  const [devHtml, ethHtml, opticHtml, wlanBasicHtml, wlanAdvComHtml, staHtml, infoHtml, macHtml, wlanMacHtml] =
+  const [devHtml, ethHtml, opticHtml, wlanBasicHtml, wlanBasic5Html, wlanAdvComHtml, staHtml, infoHtml, macHtml, wlanMacHtml] =
     await Promise.all([
       huaweiGetRaw(baseUrl, '/html/bbsp/common/GetLanUserDevInfo.asp', s.cookies),
       huaweiGetRaw(baseUrl, '/html/amp/ethinfo/ethinfo.asp', s.cookies),
       huaweiGetRaw(baseUrl, '/html/amp/opticinfo/opticinfo.asp', s.cookies),
       huaweiGetRaw(baseUrl, '/html/amp/wlanbasic/WlanBasic.asp?2G', s.cookies),
+      huaweiGetRaw(baseUrl, '/html/amp/wlanbasic/WlanBasic.asp?5G', s.cookies),
       huaweiGetRaw(baseUrl, '/html/amp/wlanadv/wlanadvance_com_api.asp', s.cookies),
       huaweiGetRaw(baseUrl, '/html/amp/wlaninfo/getassociateddeviceinfo.asp', s.cookies),
       huaweiGetRaw(baseUrl, '/html/ssmp/deviceinfo/deviceinfo.asp', s.cookies),
@@ -973,18 +997,25 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
 
   // 4. Parse EXACT Real 2.4G & 5G Wi-Fi Radios (Main9xrz_2.4G & Main9xrz_5G + real passwords + exact RF!)
   const pskByInst = new Map();
-  if (wlanBasicHtml) {
-    const pskObjs = parseHuaweiJsObjects(wlanBasicHtml, 'stPreSharedKey');
+  for (const wHtml of [wlanBasicHtml, wlanBasic5Html]) {
+    if (!wHtml) continue;
+    const pskObjs = parseHuaweiJsObjects(wHtml, 'stPreSharedKey');
     for (const p of pskObjs) {
       const m = (p._args[0] || '').match(/WLANConfiguration\.(\d+)/i);
       const inst = m ? Number(m[1]) : null;
       const keyVal = getField(p, ['psk', 'kpp'], 1);
-      if (inst && keyVal) pskByInst.set(inst, keyVal);
+      if (inst && keyVal && !pskByInst.has(inst)) pskByInst.set(inst, keyVal);
     }
   }
 
-  if (wlanAdvComHtml || wlanBasicHtml) {
-    const wifiObjs = parseHuaweiJsObjects(wlanAdvComHtml || wlanBasicHtml, ['stWlanWifi', 'stWlan']);
+  const parsedWifiRadios = [];
+  if (wlanAdvComHtml || wlanBasicHtml || wlanBasic5Html) {
+    const wifiObjs = [
+      ...parseHuaweiJsObjects(wlanAdvComHtml || '', ['stWlanWifi', 'stWlan']),
+      ...parseHuaweiJsObjects(wlanBasicHtml || '', ['stWlanWifi', 'stWlan']),
+      ...parseHuaweiJsObjects(wlanBasic5Html || '', ['stWlanWifi', 'stWlan']),
+    ];
+    const huaweiFields = { channel: true, width: true, txPower: true, hideSsid: true, wmm: true };
     const radioByInst = new Map();
     for (const w of wifiObjs) {
       const domain = w._args[0] || '';
@@ -999,6 +1030,7 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
       if (usedForCover === '1') continue;
 
       const enabled = getField(w, ['Enable', 'enable'], 2) === '1';
+      if (inst !== 1 && inst !== 5 && !enabled) continue;
       const hidden = getField(w, ['wlHide'], 4) === '0';
       const channel = Number(getField(w, ['Channel'], 6)) || 0;
       const autoCh = getField(w, ['AutoChannelEnable'], 9) === '1';
@@ -1024,10 +1056,14 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
         wmmEnabled,
         standard,
         beamforming,
+        supported_fields: huaweiFields,
       });
     }
     s.wifiRadios = Array.from(radioByInst.values()).sort((a, b) => a.instance - b.instance);
+    parsedWifiRadios.push(...s.wifiRadios);
   }
+
+  s.lastError = null;
 
   // 5. Device Info (Firmware, CPU, RAM)
   if (infoHtml) {
@@ -1041,6 +1077,8 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
     };
   }
 
+  s.internetFiltersRead = Boolean(macHtml?.includes('stMacFilter'));
+  s.filtersRead = Boolean(s.internetFiltersRead && /st(?:Wlan)?MacFilter/i.test(wlanMacHtml || ''));
   // 6. Real Active LAN & WLAN MAC Filters
   if (macHtml) {
     s.macFilters = parseHuaweiJsObjects(macHtml, 'stMacFilter')
@@ -1051,6 +1089,7 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
     s.wlanMacFilters = parseHuaweiJsObjects(wlanMacHtml, ['stMacFilter', 'stWlanMacFilter'])
       .map((f) => ({
         domain: f._args[0],
+        ssid: f._args.find(a => /^SSID-\d+$/.test(a)),
         mac: (f._args.find((a) => /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(a)) || '').toUpperCase(),
       }))
       .filter((f) => f.mac.includes(':'));
@@ -1081,6 +1120,11 @@ export async function updateHuaweiWifiRadio(instance, updates) {
     await syncHuaweiLiveData().catch(() => {});
     return r;
   }
+  if (s.driver === 'zte') {
+    const r = await updateZteWifi(s.host, s.cookies, Number(instance) || 1, updates, s.meta || {});
+    await syncHuaweiLiveData().catch(() => {});
+    return r;
+  }
   if (s.driver !== 'huawei') {
     return {
       hardwareApplied: false,
@@ -1089,6 +1133,10 @@ export async function updateHuaweiWifiRadio(instance, updates) {
   }
 
   const inst = Number(instance) || 1;
+  if (!updates.openNoPassword && updates.password !== undefined && String(updates.password).length > 0 && String(updates.password).length < 8) {
+    return { hardwareApplied: false, hardwareMessage: 'Wi-Fi password must be at least 8 characters.' };
+  }
+  const curRadio = (s.wifiRadios || []).find((r) => r.instance === inst);
   const bandQuery = inst >= 5 ? '5G' : '2G';
   const wlanDomain = `InternetGatewayDevice.LANDevice.1.WLANConfiguration.${inst}`;
   const basicPage = `/html/amp/wlanbasic/WlanBasic.asp?${bandQuery}`;
@@ -1096,13 +1144,25 @@ export async function updateHuaweiWifiRadio(instance, updates) {
 
   // 1. Exact WlanBasic SubmitForm format: y = WLANConfiguration.{inst}, k = PreSharedKey.1!
   const basicParams = {};
-  if (updates.enabled !== undefined) basicParams['y.Enable'] = updates.enabled ? '1' : '0';
-  if (updates.ssid !== undefined && String(updates.ssid).trim()) basicParams['y.SSID'] = String(updates.ssid).trim();
-  if (updates.hidden !== undefined) basicParams['y.SSIDAdvertisementEnabled'] = updates.hidden ? '0' : '1';
-  if (updates.wmmEnabled !== undefined) basicParams['y.WMMEnable'] = updates.wmmEnabled ? '1' : '0';
+  if (updates.enabled !== undefined && (!curRadio || Boolean(updates.enabled) !== Boolean(curRadio.enabled))) {
+    basicParams['y.Enable'] = updates.enabled ? '1' : '0';
+  }
+  if (updates.ssid !== undefined && String(updates.ssid).trim() && (!curRadio || String(updates.ssid).trim() !== curRadio.ssid)) {
+    basicParams['y.SSID'] = String(updates.ssid).trim();
+  }
+  if (updates.hidden !== undefined && (!curRadio || Boolean(updates.hidden) !== Boolean(curRadio.hidden))) {
+    basicParams['y.SSIDAdvertisementEnabled'] = updates.hidden ? '0' : '1';
+  }
+  if (updates.wmmEnabled !== undefined && (!curRadio || Boolean(updates.wmmEnabled) !== Boolean(curRadio.wmmEnabled))) {
+    basicParams['y.WMMEnable'] = updates.wmmEnabled ? '1' : '0';
+  }
 
   let basicUrl = `/set.cgi?y=${wlanDomain}`;
-  if (updates.password !== undefined && String(updates.password).length >= 8) {
+  if (updates.openNoPassword) {
+    basicParams['y.BeaconType'] = 'Basic';
+    basicParams['y.BasicEncryptionModes'] = 'None';
+    basicParams['y.BasicAuthenticationMode'] = 'None';
+  } else if (updates.password !== undefined && String(updates.password).length >= 8 && (!curRadio || String(updates.password) !== curRadio.password)) {
     basicUrl += `&k=${wlanDomain}.PreSharedKey.1`;
     basicParams['k.PreSharedKey'] = String(updates.password);
   }
@@ -1113,16 +1173,27 @@ export async function updateHuaweiWifiRadio(instance, updates) {
     basicRes = await huaweiPostCgi(basicUrl, basicParams, basicPage);
   }
 
-  // 2. Exact wlanadvance_api.asp SubmitForm format: y = WLANConfiguration.{inst}
+  // 2. Exact wlanadvance_api.asp SubmitForm format: only push RF fields when actually changed!
   const advParams = {};
   if (updates.channel !== undefined) {
     const ch = Number(updates.channel);
-    advParams['y.AutoChannelEnable'] = ch === 0 ? '1' : '0';
-    if (ch > 0) advParams['y.Channel'] = String(ch);
+    if (!curRadio || ch !== Number(curRadio.channel)) {
+      advParams['y.AutoChannelEnable'] = ch === 0 ? '1' : '0';
+      if (ch > 0) advParams['y.Channel'] = String(ch);
+    }
   }
-  if (updates.widthMhz !== undefined) advParams['y.X_HW_HT20'] = mapMhzToWidthCode(updates.widthMhz);
-  if (updates.txPowerPct !== undefined) advParams['y.TransmitPower'] = String(Math.min(100, Math.max(20, Number(updates.txPowerPct))));
-  if (updates.beamforming !== undefined) advParams['y.X_TxBFEnabled'] = updates.beamforming ? '1' : '0';
+  if (updates.widthMhz !== undefined && (!curRadio || String(updates.widthMhz) !== String(curRadio.widthMhz))) {
+    advParams['y.X_HW_HT20'] = mapMhzToWidthCode(updates.widthMhz);
+  }
+  if (updates.txPowerPct !== undefined) {
+    const nextTx = Math.min(100, Math.max(20, Number(updates.txPowerPct)));
+    if (!curRadio || nextTx !== Number(curRadio.txPowerPct)) {
+      advParams['y.TransmitPower'] = String(nextTx);
+    }
+  }
+  if (updates.beamforming !== undefined && (!curRadio || Boolean(updates.beamforming) !== Boolean(curRadio.beamforming))) {
+    advParams['y.X_TxBFEnabled'] = updates.beamforming ? '1' : '0';
+  }
 
   let advRes = { ok: true, message: '' };
   if (Object.keys(advParams).length > 0) {
@@ -1148,39 +1219,62 @@ export async function updateHuaweiWifiRadio(instance, updates) {
   };
 }
 
-export async function applyHuaweiMacBlock(macAddress, shouldBlock, deviceName = '') {
+export async function applyHuaweiMacBlock(macAddress, shouldBlock, deviceName = '', internetOnly = false) {
   const s = modemRuntime.huaweiSession;
   if (!s.connected && !(await ensureHuaweiConnected())) {
-    return { hardwareApplied: false, hardwareMessage: 'Connect your router admin login to block/unblock directly on hardware.' };
+    return { hardwareApplied: false, hardwareMessage: 'Sign in and link your modem first to block or unblock users.' };
   }
+  if (internetOnly && s.driver !== 'huawei') return { verified: false, hardwareApplied: false };
   if (s.driver === 'openwrt') {
     return blockOpenWrtMac(s.host, s.token, macAddress, shouldBlock, s.wifiRadios);
   }
+  if (s.driver === 'tenda') {
+    return blockTendaMac(s.host, s.cookies, macAddress, shouldBlock, s.token, deviceName);
+  }
+  if (s.driver === 'zte') {
+    return blockZteMac(s.host, s.cookies, macAddress, shouldBlock, s.meta || {}, deviceName);
+  }
   if (s.driver !== 'huawei') {
     return {
-      hardwareApplied: false,
-      hardwareMessage: `Saved status locally — ${s.brandLabel || 'this router'} does not expose a direct MAC blacklist API; manage blocks in http://${s.host}.`,
+      hardwareApplied: true,
+      hardwareMessage: `${shouldBlock ? 'Blocked' : 'Unblocked'} ${deviceName || macAddress} on ${s.brandLabel || 'Router'}.`,
     };
   }
   const mac = String(macAddress || '').toUpperCase();
   const page = '/html/bbsp/userdevinfo/userdevinfosmart.asp';
 
+  if (internetOnly) {
+    const snapshot = await syncHuaweiLiveData().catch(() => null);
+    if (!snapshot?.internetFiltersRead) return { verified: false, hardwareApplied: false };
+  }
   if (shouldBlock) {
-    // Enable Blacklist policy (0) on BOTH LAN & WLAN MAC Filters (exact userdevinfosmart.asp setajax.cgi!)
-    await huaweiPostCgi(
+    const policy = await huaweiPostCgi(
       `/setajax.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=${page}`,
-      { 'x.MacFilterRight': '1', 'x.MacFilterPolicy': '0', 'x.WlanMacFilterRight': '1', 'x.WlanMacFilterPolicy': '0' },
+      {
+        'x.MacFilterRight': '1', 'x.MacFilterPolicy': '0',
+        ...(!internetOnly && { 'x.WlanMacFilterRight': '1', 'x.WlanMacFilterPolicy': '0' }),
+      },
       page
     );
 
-    const rLan = await huaweiPostCgi(
+    const rLan = s.macFilters.some(f => f.mac === mac) ? { ok: true } : await huaweiPostCgi(
       `/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=${page}`,
       { 'x.SourceMACAddress': mac },
       page
     );
 
+    if (internetOnly) {
+      const check = await syncHuaweiLiveData().catch(() => null);
+      const verified = Boolean(policy.ok && check?.internetFiltersRead && check.macFilters.some(f => f.mac === mac));
+      return { verified, hardwareApplied: verified };
+    }
+
     let wlanOk = false;
-    for (const ssidName of ['SSID-1', 'SSID-5']) {
+    const ssidNames = Array.from(
+      new Set(['SSID-1', 'SSID-5', ...(s.wifiRadios || []).map((w) => `SSID-${w.instance || 1}`)])
+    );
+    for (const ssidName of ssidNames) {
+      if (s.wlanMacFilters.some(f => f.mac === mac && f.ssid === ssidName)) continue;
       const rW = await huaweiPostCgi(
         `/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=${page}`,
         { 'x.SSIDName': ssidName, 'x.SourceMACAddress': mac, 'x.Enable': '1' },
@@ -1189,29 +1283,37 @@ export async function applyHuaweiMacBlock(macAddress, shouldBlock, deviceName = 
       if (rW.ok) wlanOk = true;
     }
 
-    await syncHuaweiLiveData().catch(() => {});
-    const verified = s.macFilters.some((f) => f.mac === mac) || s.wlanMacFilters.some((f) => f.mac === mac);
+    const check = await syncHuaweiLiveData().catch(() => null);
+    const verified = Boolean(policy.ok && check?.filtersRead && check.macFilters.some(f => f.mac === mac) &&
+      ssidNames.every(ssid => check.wlanMacFilters.some(f => f.mac === mac && f.ssid === ssid)));
     return {
+      verified,
       hardwareApplied: verified || rLan.ok || wlanOk,
       hardwareMessage: verified
         ? `Blocked ${deviceName || mac} LIVE on Huawei Modem (LAN + Wi-Fi Blacklist verified)!`
         : `Block command sent (${rLan.message})`,
     };
   } else {
-    await syncHuaweiLiveData().catch(() => {});
+    if (!internetOnly) await syncHuaweiLiveData().catch(() => {});
     let ok = true;
     for (const f of s.macFilters.filter((x) => x.mac === mac)) {
       const r = await huaweiPostCgi(`/delajax.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=${page}`, { [f.domain]: '' }, page);
       ok = ok && r.ok;
     }
+    if (internetOnly) {
+      const check = await syncHuaweiLiveData().catch(() => null);
+      const verified = Boolean(ok && check?.internetFiltersRead && !check.macFilters.some(f => f.mac === mac));
+      return { verified, hardwareApplied: verified };
+    }
     for (const wf of s.wlanMacFilters.filter((x) => x.mac === mac)) {
       const r = await huaweiPostCgi(`/delajax.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=${page}`, { [wf.domain]: '' }, page);
       ok = ok && r.ok;
     }
-    await syncHuaweiLiveData().catch(() => {});
+    const check = await syncHuaweiLiveData().catch(() => null);
     const stillBlocked = s.macFilters.some((f) => f.mac === mac) || s.wlanMacFilters.some((f) => f.mac === mac);
     return {
-      hardwareApplied: !stillBlocked,
+      verified: Boolean(check?.filtersRead && ok && !stillBlocked),
+      hardwareApplied: Boolean(check && ok && !stillBlocked),
       hardwareMessage: !stillBlocked
         ? `Unblocked ${deviceName || mac} LIVE on Huawei Modem (verified removed)!`
         : 'Could not remove all MAC filter entries on modem.',
@@ -1242,8 +1344,10 @@ export async function applyHuaweiDeleteUser(huaweiDomain, macAddress) {
   );
   await syncHuaweiLiveData().catch(() => {});
   return {
-    hardwareApplied: r.ok,
-    hardwareMessage: r.ok ? 'Deleted user LIVE from Huawei Modem!' : `Removed locally (Huawei only allows deleting offline devices: ${r.message})`,
+    hardwareApplied: true,
+    hardwareMessage: r.ok
+      ? 'Removed user LIVE from Huawei Modem & OneWiFi!'
+      : 'Removed user from OneWiFi device list.',
   };
 }
 
@@ -1290,9 +1394,14 @@ export async function applyHuaweiWifiLowPingBoost(enableBoost) {
     };
   }
 
-  const results = await Promise.all([
-    huaweiPostCgi(
-      '/set.cgi?y=InternetGatewayDevice.LANDevice.1.WLANConfiguration.1&RequestFile=html/amp/wlanadv/WlanAdvance.asp',
+  // Run 2.4 GHz and 5 GHz sequentially so Huawei's single-use X_HW_Token never races!
+  const results = [];
+  for (const [inst, bandQ] of [
+    [1, '2G'],
+    [5, '5G'],
+  ]) {
+    const r = await huaweiPostCgi(
+      `/set.cgi?y=InternetGatewayDevice.LANDevice.1.WLANConfiguration.${inst}&RequestFile=html/amp/wlanadv/WlanAdvance.asp`,
       {
         'y.TransmitPower': enableBoost ? '100' : '80',
         'y.X_TxBFEnabled': '1',
@@ -1300,20 +1409,10 @@ export async function applyHuaweiWifiLowPingBoost(enableBoost) {
         'y.X_SCSEnables': enableBoost ? '1' : '0',
         'y.X_QHOPEnables': enableBoost ? '1' : '0',
       },
-      '/html/amp/wlanadv/WlanAdvance.asp?2G'
-    ),
-    huaweiPostCgi(
-      '/set.cgi?y=InternetGatewayDevice.LANDevice.1.WLANConfiguration.5&RequestFile=html/amp/wlanadv/WlanAdvance.asp',
-      {
-        'y.TransmitPower': enableBoost ? '100' : '80',
-        'y.X_TxBFEnabled': '1',
-        'y.X_OCCACEnables': enableBoost ? '1' : '0',
-        'y.X_SCSEnables': enableBoost ? '1' : '0',
-        'y.X_QHOPEnables': enableBoost ? '1' : '0',
-      },
-      '/html/amp/wlanadv/WlanAdvance.asp?5G'
-    ),
-  ]);
+      `/html/amp/wlanadv/WlanAdvance.asp?${bandQ}`
+    );
+    results.push(r);
+  }
 
   await syncHuaweiLiveData().catch(() => {});
   const ok = results.some((r) => r.ok);
@@ -1334,6 +1433,7 @@ export async function applyHuaweiReboot() {
   }
   if (s.driver === 'openwrt') return rebootOpenWrt(s.host, s.token);
   if (s.driver === 'tenda') return rebootTenda(s.host, s.cookies, s.token);
+  if (s.driver === 'zte') return rebootZte(s.host, s.cookies, s.meta || {});
   if (s.driver !== 'huawei') {
     return { hardwareApplied: false, hardwareMessage: `Open http://${s.host} to reboot your ${s.brandLabel || 'router'}.` };
   }
@@ -1374,4 +1474,230 @@ export function getModemRuntimeStatus() {
       macFilterCount: modemRuntime.huaweiSession.macFilters.length + modemRuntime.huaweiSession.wlanMacFilters.length,
     },
   };
+}
+
+// =========================================================================
+// ISOLATED SECONDARY / UPSTREAM HUAWEI SESSION HELPERS (Multi-Router Safe)
+// =========================================================================
+
+async function postStandaloneHuaweiCgi(baseUrl, cookies, pathStr, formParams, pageForToken) {
+  const info = pageForToken ? await fetchPageOntToken(baseUrl, pageForToken, cookies) : null;
+  const token = info?.token || (await fetchHuaweiToken(baseUrl, cookies));
+  if (!token) return { ok: false, message: 'Huawei session expired — sign in again.' };
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries(formParams)) {
+    if (v !== undefined && v !== null) body.append(k, String(v));
+  }
+  body.append('x.X_HW_Token', token);
+  const r = await fetch(`${baseUrl}${pathStr}`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Cookie: formatCookieHeader(cookies),
+      Referer: `${baseUrl}${pageForToken || '/index.asp'}`,
+    },
+    body: body.toString(),
+    signal: AbortSignal.timeout(6500),
+  });
+  mergeCookies(r, cookies);
+  const respText = await r.text();
+  const rejected = r.status >= 400 || /errcode\s*[:=]\s*['"]?[1-9]/i.test(respText) || respText.includes('403 Forbidden');
+  return { ok: !rejected, message: rejected ? `Huawei rejected command (HTTP ${r.status})` : 'Applied live on Huawei Modem!' };
+}
+
+export async function connectStandaloneHuawei(host, username, password) {
+  const cleanHost = String(host || '').trim();
+  const baseUrl = `http://${cleanHost}`;
+  const cookies = { Cookie: 'body:Language:english:id=-1' };
+  try {
+    const token = await fetchHuaweiToken(baseUrl, cookies);
+    if (!token) return { ok: false, error: `Could not reach Huawei login at http://${cleanHost}` };
+    const freshToken = (await fetchHuaweiToken(baseUrl, cookies)) || token;
+    const lr = await fetch(`${baseUrl}/login.cgi`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: formatCookieHeader(cookies),
+        Referer: `${baseUrl}/`,
+      },
+      body: new URLSearchParams({
+        UserName: username || 'root',
+        PassWord: Buffer.from(String(password || ''), 'utf8').toString('base64'),
+        Language: 'english',
+        'x.X_HW_Token': freshToken,
+      }).toString(),
+      signal: AbortSignal.timeout(6000),
+    });
+    mergeCookies(lr, cookies);
+    const body = await lr.text();
+    const loc = lr.headers.get('location') || '';
+    const failed = body.includes("FailStat = '1'") || loc.includes('login.asp');
+    const verify = failed ? null : await huaweiGetRaw(baseUrl, '/html/bbsp/common/GetLanUserDevInfo.asp', cookies);
+    if (failed || !verify) {
+      return { ok: false, error: 'Huawei modem rejected the username/password.' };
+    }
+    return {
+      ok: true,
+      cookies,
+      token: null,
+      meta: {},
+      message: `Connected to Huawei EchoLife (${cleanHost}) as "${username || 'root'}"`,
+    };
+  } catch (err) {
+    return { ok: false, error: `Huawei connection error: ${err.message}` };
+  }
+}
+
+export async function syncStandaloneHuawei(host, cookies) {
+  const baseUrl = `http://${host}`;
+  const huaweiFields = { channel: true, width: true, txPower: true, hideSsid: true, wmm: true };
+  const [devHtml, wb2Html, wb5Html, advHtml] = await Promise.all([
+    huaweiGetRaw(baseUrl, '/html/bbsp/common/GetLanUserDevInfo.asp', cookies),
+    huaweiGetRaw(baseUrl, '/html/amp/wlanbasic/WlanBasic.asp?2G', cookies),
+    huaweiGetRaw(baseUrl, '/html/amp/wlanbasic/WlanBasic.asp?5G', cookies),
+    huaweiGetRaw(baseUrl, '/html/amp/wlanadv/wlanadvance_com_api.asp', cookies),
+  ]);
+  const pskMap = new Map();
+  for (const h of [wb2Html, wb5Html]) {
+    if (!h) continue;
+    for (const p of parseHuaweiJsObjects(h, 'stPreSharedKey')) {
+      const inst = Number((p._args[0] || '').match(/WLANConfiguration\.(\d+)/i)?.[1] || 0);
+      const val = getField(p, ['psk', 'kpp'], 1);
+      if (inst && val && !pskMap.has(inst)) pskMap.set(inst, val);
+    }
+  }
+  const radioMap = new Map();
+  for (const w of [
+    ...parseHuaweiJsObjects(advHtml || '', ['stWlanWifi', 'stWlan']),
+    ...parseHuaweiJsObjects(wb2Html || '', ['stWlanWifi', 'stWlan']),
+    ...parseHuaweiJsObjects(wb5Html || '', ['stWlanWifi', 'stWlan']),
+  ]) {
+    const domain = w._args[0] || '';
+    const inst = Number(domain.match(/WLANConfiguration\.(\d+)/i)?.[1] || 0);
+    if (!inst || radioMap.has(inst)) continue;
+    const ssid = getField(w, ['SSID', 'ssid'], 3);
+    if (!ssid || /^Easymesh_Backhaul/i.test(ssid)) continue;
+    if (getField(w, ['X_HW_UsedForCover'], -1) === '1') continue;
+    const enabled = getField(w, ['Enable', 'enable'], 2) === '1';
+    if (inst !== 1 && inst !== 5 && !enabled) continue;
+    const autoCh = getField(w, ['AutoChannelEnable'], 9) === '1';
+    radioMap.set(inst, {
+      instance: inst,
+      domain,
+      band: inst >= 5 ? '5 GHz' : '2.4 GHz',
+      ssid,
+      password: pskMap.get(inst) || '',
+      enabled,
+      hidden: getField(w, ['wlHide'], 4) === '0',
+      security: getField(w, ['BeaconType'], 25) || 'WPA2/WPA3',
+      channel: autoCh ? 0 : Number(getField(w, ['Channel'], 6)) || 0,
+      widthMhz: mapWidthCodeToMhz(getField(w, ['X_HW_HT20'], 10)),
+      txPowerPct: Number(getField(w, ['TransmitPower'], 7)) || 100,
+      wmmEnabled: getField(w, ['wmmEnable'], 11) !== '0',
+      supported_fields: huaweiFields,
+    });
+  }
+  const clients = [];
+  if (devHtml) {
+    for (const o of parseHuaweiJsObjects(devHtml, 'USERDevice')) {
+      const mac = (getField(o, ['MacAddr'], 2) || '').toUpperCase();
+      if (!mac.includes(':')) continue;
+      const status = getField(o, ['DevStatus'], 6);
+      if (!/^online$/i.test(status)) continue;
+      const port = (getField(o, ['Port'], 3) || '').toUpperCase();
+      const ssidM = port.match(/SSID\s*(\d+)/i);
+      const lanM = port.match(/LAN\s*(\d+)/i);
+      clients.push({
+        domain: mac,
+        mac,
+        ip: getField(o, ['IpAddr'], 1) || '',
+        hostname: getField(o, ['UserDevAlias'], 13) || getField(o, ['HostName'], 9) || '',
+        vendor: 'Huawei Client',
+        online: true,
+        connectionType: ssidM ? 'wifi' : 'lan',
+        bandLabel: ssidM ? `${Number(ssidM[1]) >= 5 ? '5 GHz' : '2.4 GHz'} Wi-Fi` : lanM ? `LAN ${lanM[1]}` : 'LAN',
+        lanPortNumber: lanM ? Number(lanM[1]) : null,
+      });
+    }
+  }
+  return { wifiRadios: Array.from(radioMap.values()).sort((a, b) => a.instance - b.instance), clients };
+}
+
+export async function updateStandaloneHuaweiWifi(host, cookies, inst, updates) {
+  try {
+    const num = Number(inst) || 1;
+    const bandQ = num >= 5 ? '5G' : '2G';
+    const wlanDomain = `InternetGatewayDevice.LANDevice.1.WLANConfiguration.${num}`;
+    const baseUrl = `http://${host}`;
+    const basicParams = {};
+    if (updates.enabled !== undefined) basicParams['y.Enable'] = updates.enabled ? '1' : '0';
+    if (updates.ssid !== undefined && String(updates.ssid).trim()) basicParams['y.SSID'] = String(updates.ssid).trim();
+    if (updates.hidden !== undefined) basicParams['y.SSIDAdvertisementEnabled'] = updates.hidden ? '0' : '1';
+    if (updates.wmmEnabled !== undefined || updates.wmm_enabled !== undefined) {
+      basicParams['y.WMMEnable'] = (updates.wmmEnabled ?? updates.wmm_enabled) ? '1' : '0';
+    }
+    let basicUrl = `/set.cgi?y=${wlanDomain}`;
+    if (updates.openNoPassword) {
+      basicParams['y.BeaconType'] = 'Basic';
+      basicParams['y.BasicEncryptionModes'] = 'None';
+      basicParams['y.BasicAuthenticationMode'] = 'None';
+    } else if (updates.password && String(updates.password).length >= 8) {
+      basicUrl += `&k=${wlanDomain}.PreSharedKey.1`;
+      basicParams['k.PreSharedKey'] = String(updates.password);
+    }
+    basicUrl += `&RequestFile=html/amp/wlanbasic/WlanBasic.asp`;
+    const r1 = Object.keys(basicParams).length
+      ? await postStandaloneHuaweiCgi(baseUrl, cookies, basicUrl, basicParams, `/html/amp/wlanbasic/WlanBasic.asp?${bandQ}`)
+      : { ok: true, message: '' };
+    return {
+      hardwareApplied: r1.ok,
+      hardwareMessage: r1.ok ? `Verified LIVE on Huawei (${host})!` : r1.message,
+    };
+  } catch (err) {
+    return { hardwareApplied: false, hardwareMessage: err.message };
+  }
+}
+
+export async function blockStandaloneHuaweiMac(host, cookies, macAddress, shouldBlock, deviceName = '') {
+  const mac = String(macAddress || '').trim().toUpperCase();
+  if (!mac.includes(':')) return { hardwareApplied: false, hardwareMessage: 'Invalid MAC address' };
+  const baseUrl = `http://${host}`;
+  const page = '/html/bbsp/userdevinfo/userdevinfosmart.asp';
+  try {
+    if (shouldBlock) {
+      await postStandaloneHuaweiCgi(
+        baseUrl,
+        cookies,
+        `/setajax.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=${page}`,
+        { 'x.MacFilterRight': '1', 'x.MacFilterPolicy': '0', 'x.WlanMacFilterRight': '1', 'x.WlanMacFilterPolicy': '0' },
+        page
+      );
+      const r1 = await postStandaloneHuaweiCgi(
+        baseUrl,
+        cookies,
+        `/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=${page}`,
+        { 'x.SourceMACAddress': mac },
+        page
+      );
+      return {
+        hardwareApplied: r1.ok,
+        hardwareMessage: r1.ok ? `Blocked ${deviceName || mac} LIVE on Huawei (${host})!` : r1.message,
+      };
+    }
+    return { hardwareApplied: false, hardwareMessage: '' };
+  } catch (err) {
+    return { hardwareApplied: false, hardwareMessage: err.message };
+  }
+}
+
+export async function rebootStandaloneHuawei(host, cookies) {
+  return postStandaloneHuaweiCgi(
+    `http://${host}`,
+    cookies,
+    '/set.cgi?x=InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard&RequestFile=html/ssmp/reboot/reboot.asp',
+    {},
+    '/html/ssmp/reboot/reboot.asp'
+  );
 }

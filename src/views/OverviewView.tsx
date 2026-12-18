@@ -1,15 +1,12 @@
+import { Sheet } from '../components/Sheet';
 import React, { useState } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
   ExternalLink,
   Gauge,
   KeyRound,
   LogOut,
-  Network,
   RefreshCw,
   RotateCcw,
-  Users,
   Wifi,
   X,
   Zap,
@@ -19,10 +16,11 @@ import type { BootstrapPayload, SpeedTestResult, TelemetrySnapshot } from '../ty
 import { BandwidthChart, PingChart } from '../components/Charts';
 
 interface Props {
+  stale: boolean;
   data: BootstrapPayload;
   telemetry: TelemetrySnapshot;
   onRefresh: () => Promise<void>;
-  onNavigate: (tab: string) => void;
+  onNavigate: (tab: string, nodeId?: number) => void;
   notify: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -35,22 +33,25 @@ const DRIVER_OPTIONS = [
   { value: 'tplink', label: 'TP-Link / Mercusys' },
   { value: 'fiberhome', label: 'FiberHome ONT' },
   { value: 'asus', label: 'ASUS Router' },
-  { value: 'universal', label: 'Universal / UPnP Only (No Password)' },
+  { value: 'universal', label: 'Standard Router (HTTP Login)' },
 ];
 
-function formatBytes(bytes: number): string {
+function formatBytesCompact(bytes: number): string {
   if (!bytes) return '0 MB';
   const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 10) return `${gb.toFixed(1)} GB`;
   if (gb >= 1) return `${gb.toFixed(2)} GB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
 }
 
-function formatRate(mbps: number): string {
-  if (mbps < 1) return `${Math.round(mbps * 1000)} Kbps`;
-  return `${mbps.toFixed(2)} Mbps`;
+function splitRate(mbps: number): { value: string; unit: string } {
+  if (mbps < 1) {
+    return { value: `${Math.round(mbps * 1000)}`, unit: 'Kbps' };
+  }
+  return { value: mbps >= 100 ? mbps.toFixed(0) : mbps >= 10 ? mbps.toFixed(1) : mbps.toFixed(2), unit: 'Mbps' };
 }
 
-export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNavigate, notify }) => {
+export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNavigate, notify, stale }) => {
   const [syncing, setSyncing] = useState(false);
   const [testingSpeed, setTestingSpeed] = useState(false);
   const [boosting, setBoosting] = useState(false);
@@ -70,7 +71,8 @@ export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNa
   const caps = modemStatus?.capabilities;
   const routerConnected = Boolean(modemStatus?.huaweiAdminSession?.connected);
   const activeDriverLabel = modemStatus?.brandLabel || modemStatus?.huaweiAdminSession?.brandLabel || 'Universal Mode';
-  const cleanModel = (data.router.model || 'Wi-Fi Router').replace(/\s*[-|–—]?\s*(login\s*(screen|page)?|home)$/i, '').trim() || 'Wi-Fi Router';
+  const cleanModel =
+    (data.router.model || 'Wi-Fi Router').replace(/\s*[-|–—]?\s*(login\s*(screen|page)?|home)$/i, '').trim() || 'Wi-Fi Router';
   const managedNodes = data.nodes || [];
   const hasHardwareMetrics =
     telemetry.system.cpuPct !== null ||
@@ -183,227 +185,119 @@ export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNa
   const onlineList = data.devices
     .filter((d) => {
       const st = telemetry.devices[d.id]?.effectiveStatus;
-      return st === 'online' || st === 'limited';
+      return st ? st === 'online' || st === 'limited' : d.is_online && !d.is_blocked;
     })
-    .slice(0, 8);
+    .slice(0, 5);
+
+  const up = splitRate(telemetry.wan.upMbps);
+  const down = splitRate(telemetry.wan.downMbps);
+  const metrics = [
+    ['Download', down.value, down.unit],
+    ['Upload', up.value, up.unit],
+    ['Ping', telemetry.wan.pingMs > 0 ? Math.round(telemetry.wan.pingMs) : '—', 'ms'],
+  ];
 
   return (
-    <div className="space-y-5 sm:space-y-6">
-      {/* Main Router Command Header */}
-      <div className="onyx-card p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-2 min-w-0">
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight break-words">
-              {cleanModel}
+    <div className="space-y-4 sm:space-y-6">
+      <section className="network-summary" aria-label="Network overview">
+        <div className="min-w-0 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-xl sm:text-2xl font-semibold tracking-tight break-words min-w-0">
+              {data.wifiNetworks.find(r => r.enabled)?.ssid || cleanModel}
             </h2>
-            <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono bg-[#121218] border border-[#262632] text-zinc-200">
-              <span className={`w-2 h-2 rounded-full ${routerConnected ? 'bg-emerald-500' : modemStatus?.upnpConnected ? 'bg-sky-400' : 'bg-amber-500'}`} />
-              {routerConnected ? `${activeDriverLabel}` : modemStatus?.upnpConnected ? 'UPnP Live' : 'Sign In to Manage'}
+            <span className="text-sm text-zinc-300 inline-flex items-center gap-2">
+              <Wifi className={`w-4 h-4 ${!stale && telemetry.wan.connectionStatus === 'Connected' ? 'text-[var(--signal)]' : 'text-amber-300'}`} />
+              {stale ? 'Status unknown' : telemetry.wan.connectionStatus || 'Checking'}
             </span>
           </div>
-          <div className="text-xs sm:text-sm font-mono text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">
-            <span>Gateway {data.router.lan_ip || '--'}</span>
-            {data.router.public_ip && <span>Public {data.router.public_ip}</span>}
-            {data.router.isp && <span className="truncate max-w-[260px]">{data.router.isp}</span>}
-            {telemetry.system.uptimeSec > 0 && <span>Uptime {formatUptime(telemetry.system.uptimeSec)}</span>}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5">
-          <button
-            onClick={openModemLogin}
-            className={`${routerConnected ? 'btn-onyx-secondary' : 'btn-onyx-primary col-span-2 sm:col-span-1'}`}
-          >
-            <KeyRound className="w-4 h-4" />
-            {routerConnected ? 'Router Linked' : 'Connect Router'}
-          </button>
-          {caps?.wifiBoost && (
-            <button onClick={toggleBoost} disabled={boosting} className={data.qos.gaming_boost_enabled ? 'btn-onyx-primary' : 'btn-onyx-secondary'}>
-              <Zap className="w-4 h-4" />
-              {data.qos.gaming_boost_enabled ? 'Boost: ON' : 'Boost Ping'}
-            </button>
-          )}
-          <button onClick={runSpeedTest} disabled={testingSpeed} className="btn-onyx-secondary">
-            <Gauge className={`w-4 h-4 ${testingSpeed ? 'animate-spin' : ''}`} />
-            {testingSpeed ? 'Testing...' : 'Speed Test'}
-          </button>
-          <div className="flex gap-2">
-            <button onClick={syncAll} disabled={syncing} className="btn-onyx-secondary flex-1">
-              <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
-              {syncing ? 'Scanning' : 'Scan All'}
-            </button>
-            {caps?.reboot !== false && (
-              <button onClick={rebootModem} title="Reboot Router" className="btn-onyx-secondary px-3.5">
-                <RotateCcw className="w-4 h-4" />
+          <dl className="grid grid-cols-3 gap-2 sm:gap-4">
+            {metrics.map(([name, value, unit]) => (
+              <div key={name}>
+                <dt className="text-xs sm:text-sm text-zinc-400">{name}</dt>
+                <dd className="flex flex-wrap items-baseline gap-x-1.5 mt-1 tabular-nums">
+                  <span className="text-2xl sm:text-3xl font-semibold tracking-tight">{value}</span>
+                  <span className="text-xs text-zinc-400">{unit}</span>
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:gap-3">
+              <button
+                onClick={runSpeedTest}
+                disabled={testingSpeed}
+                className="btn-onyx-primary flex-1 sm:flex-initial px-2.5 sm:px-4 text-xs sm:text-sm min-w-0"
+              >
+                <Gauge className={`w-4 h-4 shrink-0 ${testingSpeed ? 'animate-spin' : ''}`} />
+                <span className="truncate">{testingSpeed ? 'Testing...' : 'Speed test'}</span>
               </button>
-            )}
+              <button
+                onClick={syncAll}
+                disabled={syncing}
+                className="btn-onyx-secondary flex-1 sm:flex-initial px-2.5 sm:px-4 text-xs sm:text-sm min-w-0"
+              >
+                <RefreshCw className={`w-4 h-4 shrink-0 ${syncing ? 'animate-spin' : ''}`} />
+                <span className="truncate">{syncing ? 'Scanning' : 'Scan devices'}</span>
+              </button>
           </div>
         </div>
-      </div>
-
+        <figure>
+          <figcaption className="flex items-center justify-between gap-2 text-xs sm:text-sm mb-2">
+            <span className="font-semibold">{stale ? 'Last activity' : 'Live traffic'}</span>
+            <span className="flex items-center gap-3 text-xs">
+              <span className="text-[var(--signal)]">━ Download</span>
+              <span className="text-[#b5b5ff]">┄ Upload</span>
+            </span>
+          </figcaption>
+          {telemetry.history.length > 1 ? <BandwidthChart history={telemetry.history} /> :
+            <p className="py-8 text-center text-sm text-zinc-400">{stale ? 'Traffic unavailable' : 'Waiting for traffic data…'}</p>}
+        </figure>
+      </section>
       {/* Measured Real Speed Strip */}
       {speedResult && (
-        <div className="onyx-card px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm font-mono">
-          <span className="text-zinc-400">Last Real Speed Test</span>
-          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-x-5 gap-y-2 tabular-nums">
+        <div className="onyx-card p-4 sm:px-5 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-sm font-mono">
+          <span className="text-xs sm:text-sm text-zinc-400">Last speed test</span>
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-x-5 gap-y-2 tabular-nums text-xs sm:text-sm">
             <span className="text-white font-bold">↓ {speedResult.measuredDownMbps} Mbps</span>
             <span className="text-zinc-200">↑ {speedResult.measuredUpMbps} Mbps</span>
-            <span className="text-zinc-400">Ping {speedResult.idlePingMs}→{speedResult.loadedPingMs}ms</span>
+            <span className="text-zinc-400">Ping {Math.round(speedResult.idlePingMs)}→{Math.round(speedResult.loadedPingMs)}ms</span>
             <span className="px-2.5 py-0.5 rounded-lg bg-[#141419] border border-[#27272f] text-emerald-400 font-semibold w-fit">
-              Bloat {speedResult.bufferbloatGrade}
+              Bufferbloat {speedResult.bufferbloatGrade}
             </span>
           </div>
         </div>
       )}
 
-      {/* 4 Upscaled Metric Cards (2x2 on phones, 4-col on desktop) */}
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3.5 sm:gap-4">
-        <div className="onyx-card p-4 sm:p-5 space-y-3">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-xs uppercase tracking-wider text-zinc-400 font-medium truncate">Live Traffic</span>
-            {data.router.wan_down_mbps > 0 && (
-              <span className="text-xs font-mono text-zinc-400 shrink-0">↓{data.router.wan_down_mbps}M</span>
-            )}
-          </div>
-          <div className="font-mono tabular-nums">
-            <span className="text-xl sm:text-3xl font-bold text-white flex items-center gap-1.5 truncate">
-              <ArrowDown className="w-4 h-4 sm:w-5 sm:h-5 text-zinc-400 shrink-0" />
-              <span className="truncate">{formatRate(telemetry.wan.downMbps)}</span>
-            </span>
-          </div>
-          <div className="text-xs font-mono text-zinc-400 flex items-center justify-between gap-1 pt-2.5 border-t border-[#18181f] tabular-nums">
-            <span className="flex items-center gap-1 truncate"><ArrowUp className="w-3.5 h-3.5 shrink-0" />{formatRate(telemetry.wan.upMbps)}</span>
-            <span className="truncate">{formatBytes(telemetry.wan.totalBytesReceived)}</span>
-          </div>
-        </div>
-
-        <div className="onyx-card p-4 sm:p-5 space-y-3">
-          <div className="text-xs uppercase tracking-wider text-zinc-400 font-medium truncate">Internet Ping</div>
-          <div className="flex items-baseline justify-between gap-1 font-mono tabular-nums">
-            <span className="text-xl sm:text-3xl font-bold text-white truncate">
-              {telemetry.wan.pingMs > 0 ? telemetry.wan.pingMs.toFixed(0) : '--'}
-              <span className="text-xs sm:text-sm text-zinc-400 ml-1">ms</span>
-            </span>
-            <span className="text-xs px-2 py-0.5 rounded-lg bg-[#141419] border border-[#25252e] text-emerald-400 font-semibold shrink-0">
-              {telemetry.wan.stabilityGrade}
-            </span>
-          </div>
-          <div className="text-xs font-mono text-zinc-400 flex items-center justify-between gap-1 pt-2.5 border-t border-[#18181f] tabular-nums">
-            <span className="truncate">GW {telemetry.wan.gatewayPingMs || '--'}ms</span>
-            <span className="truncate">Jit {telemetry.wan.jitterMs}ms</span>
-          </div>
-        </div>
-
-        <div onClick={() => onNavigate('users')} className="onyx-card p-4 sm:p-5 space-y-3 cursor-pointer hover:border-[#323240] transition">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-xs uppercase tracking-wider text-zinc-400 font-medium truncate">Connected</span>
-            <Users className="w-4 h-4 text-zinc-400 shrink-0" />
-          </div>
-          <div className="flex items-baseline gap-2 font-mono tabular-nums">
-            <span className="text-xl sm:text-3xl font-bold text-white">{telemetry.system.onlineDevices}</span>
-            <span className="text-xs sm:text-sm text-zinc-400">/ {telemetry.system.totalDevices}</span>
-          </div>
-          <div className="text-xs font-mono text-zinc-400 flex items-center justify-between gap-1 pt-2.5 border-t border-[#18181f]">
-            {caps?.macBlock ? (
-              <span className={`truncate ${telemetry.system.blockedDevices > 0 ? 'text-red-400' : ''}`}>
-                {telemetry.system.blockedDevices} blocked
-              </span>
-            ) : (
-              <span className="truncate text-emerald-400/90">Live LAN</span>
-            )}
-            <span className="truncate text-zinc-300">View →</span>
-          </div>
-        </div>
-
-        <div onClick={() => onNavigate('wifi')} className="onyx-card p-4 sm:p-5 space-y-3 cursor-pointer hover:border-[#323240] transition">
-          <div className="flex items-center justify-between gap-1">
-            <span className="text-xs uppercase tracking-wider text-zinc-400 font-medium truncate">
-              {hasHardwareMetrics ? 'Health' : 'Wi-Fi Fleet'}
-            </span>
-            <Network className="w-4 h-4 text-zinc-400 shrink-0" />
-          </div>
-          {hasHardwareMetrics ? (
-            <>
-              <div className="grid grid-cols-3 gap-1.5 font-mono text-center tabular-nums">
-                <div className="onyx-inset py-1.5">
-                  <div className="text-sm font-bold text-white">{telemetry.system.cpuPct ?? '--'}%</div>
-                  <div className="text-[10px] text-zinc-500">CPU</div>
-                </div>
-                <div className="onyx-inset py-1.5">
-                  <div className="text-sm font-bold text-white">{telemetry.system.ramPct ?? '--'}%</div>
-                  <div className="text-[10px] text-zinc-500">RAM</div>
-                </div>
-                <div className="onyx-inset py-1.5">
-                  <div className="text-sm font-bold text-white">{telemetry.system.tempC ?? '--'}°</div>
-                  <div className="text-[10px] text-zinc-500">TEMP</div>
-                </div>
-              </div>
-              <div className="text-xs font-mono text-zinc-400 flex justify-between gap-1 truncate">
-                <span className="truncate">RX {telemetry.system.opticRxDbm || '--'}</span>
-                <span className="truncate">{managedNodes.length} Nodes</span>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="flex items-baseline gap-2 font-mono tabular-nums">
-                <span className="text-xl sm:text-3xl font-bold text-white">{managedNodes.length || 1}</span>
-                <span className="text-xs sm:text-sm text-zinc-400">{managedNodes.length === 1 ? 'router' : 'routers'}</span>
-              </div>
-              <div className="text-xs font-mono text-zinc-400 flex items-center justify-between pt-2.5 border-t border-[#18181f]">
-                <span className="truncate">{activeDriverLabel}</span>
-                <span className="text-zinc-300 shrink-0">Manage →</span>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
-
-      {/* Live Telemetry Charts */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <div className="onyx-card p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-zinc-100">WAN Bandwidth</span>
-            <div className="flex items-center gap-3 text-xs font-mono text-zinc-400">
-              <span className="text-zinc-100">— Down</span>
-              <span>- - Up</span>
-            </div>
-          </div>
-          <BandwidthChart history={telemetry.history} />
-        </div>
-
-        <div className="onyx-card p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold text-zinc-100">Latency &amp; Jitter (1.1.1.1)</span>
-            <div className="flex items-center gap-3 text-xs font-mono text-zinc-400">
-              <span className="text-emerald-400">— Ping</span>
-              <span>- - Jitter</span>
-            </div>
-          </div>
-          <PingChart history={telemetry.history} />
-        </div>
-      </div>
-
       {/* Online Users + Centralized Router & Extender Fleet */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <div className="onyx-card p-5 space-y-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-base font-semibold text-white">Online Devices</span>
-            <button onClick={() => onNavigate('users')} className="text-sm text-zinc-300 hover:text-white transition">
+        <div className="onyx-card p-4 sm:p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-base font-semibold text-white">{stale ? 'Last seen online' : 'Devices online'} · {telemetry.system.onlineDevices}</h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('users')}
+              className="min-h-[44px] px-2 -mr-2 inline-flex items-center text-sm text-[var(--signal)] hover:text-white whitespace-nowrap shrink-0 transition"
+            >
               Manage all →
             </button>
           </div>
           <div className="divide-y divide-[#18181f]">
             {onlineList.map((d) => {
               const live = telemetry.devices[d.id];
+              const isExt = Boolean(d.node_host && data.router.lan_ip && d.node_host !== data.router.lan_ip);
               return (
                 <div key={d.id} className="py-3 flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-sm font-medium text-zinc-100 truncate flex items-center gap-2.5">
+                    <div className="text-sm font-medium text-zinc-100 truncate flex items-center gap-2">
                       <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                       <span className="truncate">{d.name}</span>
+                      {isExt && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white text-zinc-950 font-semibold shrink-0">
+                          EXT
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs font-mono text-zinc-400 truncate mt-0.5">
-                      {d.ip_address} • {d.node_label || d.wifi_band}
+                      {d.ip_address} • {isExt ? `${d.node_host} • ${d.wifi_band}` : d.wifi_band}
                     </div>
                   </div>
                   <div className="text-right font-mono text-xs sm:text-sm tabular-nums shrink-0 text-zinc-200">
@@ -413,23 +307,34 @@ export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNa
               );
             })}
             {onlineList.length === 0 && (
-              <div className="py-8 text-center text-sm text-zinc-400">Tap <strong className="text-white">Scan All</strong> above to discover all devices on your Wi-Fi.</div>
+              <div className="py-8 text-center text-sm text-zinc-400">
+                Select <strong className="text-white">Scan devices</strong> above to discover all devices on your Wi-Fi.
+              </div>
             )}
           </div>
         </div>
 
-        <div className="onyx-card p-5 space-y-3.5">
-          <div className="flex items-center justify-between">
-            <span className="text-base font-semibold text-white">Managed Modems &amp; Extenders</span>
-            <button onClick={() => onNavigate('wifi')} className="text-sm text-zinc-300 hover:text-white transition">
-              Wi-Fi &amp; Sync →
+        <div className="onyx-card p-4 sm:p-5 space-y-3">
+          <div className="flex items-center flex-wrap justify-between gap-x-2">
+            <h3 className="text-base font-semibold text-white">Routers &amp; extenders</h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('wifi')}
+              className="min-h-[44px] px-2 -mr-2 inline-flex items-center text-sm text-[var(--signal)] hover:text-white whitespace-nowrap shrink-0 transition"
+            >
+              Settings →
             </button>
           </div>
-          <div className="space-y-2.5">
+          <div className="divide-y divide-[#26282e]">
             {managedNodes.map((n) => (
-              <div key={n.id} onClick={() => onNavigate('wifi')} className="onyx-inset px-4 py-3.5 flex items-center justify-between gap-3 cursor-pointer hover:border-[#2e2e3a] transition">
+              <button
+                key={n.id}
+                type="button"
+                onClick={() => onNavigate('wifi', n.id)}
+                className="w-full text-left py-3.5 flex items-center justify-between gap-3 hover:bg-white/5 active:scale-[0.99] transition"
+              >
                 <div className="flex items-center gap-3 min-w-0">
-                  <Wifi className={`w-5 h-5 shrink-0 ${n.connected ? 'text-white' : 'text-zinc-500'}`} />
+                  <Wifi className={`w-5 h-5 shrink-0 ${n.connected ? 'text-[var(--signal)]' : 'text-zinc-500'}`} />
                   <div className="min-w-0">
                     <div className="text-sm font-semibold text-white truncate">
                       {n.name.replace(/\s*[-|–—]?\s*(login\s*(screen|page)?|home)$/i, '').trim() || n.name}
@@ -440,43 +345,114 @@ export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNa
                     </div>
                   </div>
                 </div>
-                <span className={`text-xs font-mono px-2.5 py-1 rounded-lg border shrink-0 ${n.connected ? 'border-emerald-900 text-emerald-400 bg-emerald-950/30' : 'border-zinc-800 text-zinc-400'}`}>
-                  {n.connected ? 'LINKED' : 'ADD LOGIN'}
+                <span
+                  className={`text-[11px] font-mono px-2.5 py-1 rounded-lg border shrink-0 ${
+                    n.connected ? 'border-emerald-900 text-emerald-400 bg-emerald-950/30' : 'border-zinc-800 text-zinc-400'
+                  }`}
+                >
+                  {stale ? 'Last seen' : n.connected ? 'Connected' : 'Sign in'}
                 </span>
-              </div>
+              </button>
             ))}
             {managedNodes.length === 0 && (
               <div className="onyx-inset p-4 text-sm text-zinc-400 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <span>Connect your Main Modem or Extender Router to manage Wi-Fi SSIDs &amp; passwords centrally.</span>
-                <button onClick={openModemLogin} className="btn-onyx-secondary w-full sm:w-auto">Connect</button>
+                <span>Connect your Main Modem or Extender Router to manage network names and passwords centrally.</span>
+                <button onClick={openModemLogin} className="btn-onyx-secondary w-full sm:w-auto">
+                  Connect
+                </button>
               </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <details className="onyx-card px-4 sm:px-6">
+        <summary className="py-4 font-semibold">Connection details</summary>
+        <p className="text-sm text-zinc-400 pb-4 break-words">
+          Received {formatBytesCompact(telemetry.wan.totalBytesReceived)} · Gateway {telemetry.wan.gatewayPingMs || '—'} ms · Jitter {telemetry.wan.jitterMs} ms
+        </p>
+        <div className="min-w-0 pb-4 space-y-2.5">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <h3 className="text-sm font-semibold text-zinc-100">Latency &amp; Jitter (1.1.1.1)</h3>
+            <div className="flex items-center gap-3 text-xs font-mono text-zinc-400 shrink-0">
+              <span className="text-emerald-400">— Ping</span>
+              <span>- - Jitter</span>
+            </div>
+          </div>
+          <PingChart history={telemetry.history} />
+        </div>
+      </details>
+
+      <details className="onyx-card px-4 sm:px-6">
+        <summary className="py-4 font-semibold">Manage router</summary>
+        <div className="space-y-4 pb-4">
+          <p className="break-words text-sm">{cleanModel} · {activeDriverLabel}</p>
+          <div className="text-xs sm:text-sm font-mono text-zinc-400 flex flex-wrap gap-x-3.5 gap-y-1">
+            <span>Gateway {data.router.lan_ip || '--'}</span>
+            {data.router.public_ip && <span>Public {data.router.public_ip}</span>}
+            {data.router.isp && <span className="truncate max-w-full sm:max-w-[260px]">{data.router.isp}</span>}
+            {telemetry.system.uptimeSec > 0 && <span>Uptime {formatUptime(telemetry.system.uptimeSec)}</span>}
+          </div>
+          {hasHardwareMetrics && (
+            <p className="text-sm text-zinc-300 break-words">
+              CPU {telemetry.system.cpuPct ?? '—'}% · RAM {telemetry.system.ramPct ?? '—'}% · Temperature {telemetry.system.tempC ?? '—'}°C · Optical RX {telemetry.system.opticRxDbm || '—'}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={openModemLogin}
+              className={`${routerConnected ? 'btn-onyx-secondary' : 'btn-onyx-primary'} px-3 sm:px-4 text-xs sm:text-sm min-w-0`}
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span className="truncate">{routerConnected ? 'Change login' : 'Connect router'}</span>
+            </button>
+            {caps?.wifiBoost && (
+              <button
+                onClick={toggleBoost}
+                disabled={boosting}
+                className={`${data.qos.gaming_boost_enabled ? 'btn-onyx-primary' : 'btn-onyx-secondary'} px-3 sm:px-4 text-xs sm:text-sm min-w-0`}
+              >
+                <Zap className="w-4 h-4 shrink-0" />
+                <span className="truncate">{data.qos.gaming_boost_enabled ? 'Boost: ON' : 'Boost Ping'}</span>
+              </button>
+            )}
+            {caps?.reboot !== false && (
+              <button onClick={rebootModem} title="Reboot Router" aria-label="Reboot Router" className="btn-onyx-danger">
+                <RotateCcw className="w-4 h-4" /> Reboot router
+              </button>
             )}
           </div>
           {data.router.lan_ip && (
             <div className="pt-1 flex justify-end">
-              <a href={`http://${data.router.lan_ip}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-100">
-                Open Raw Admin Page (http://{data.router.lan_ip}) <ExternalLink className="w-3.5 h-3.5" />
+              <a
+                href={`http://${data.router.lan_ip}`}
+                target="_blank"
+                rel="noreferrer"
+                className="min-h-[44px] inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-100"
+              >
+                Open router settings (http://{data.router.lan_ip}) <ExternalLink className="w-3.5 h-3.5 shrink-0" />
               </a>
             </div>
           )}
         </div>
-      </div>
+      </details>
 
-      {/* Universal Router Login Modal */}
+      {/* Universal Router Login Modal (Mobile Bottom Sheet) */}
       {showModemLogin && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <form onSubmit={connectModem} className="onyx-card w-full max-w-md max-h-[90dvh] overflow-y-auto p-6 space-y-4">
+        <Sheet title="Connect router" onDismiss={() => setShowModemLogin(false)}>
+          <form onSubmit={connectModem} className="onyx-modal-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="sm:hidden w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-1" />
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-base font-bold text-white">Connect Modem / Extender Router</h3>
-                <p className="text-xs font-mono text-zinc-400 truncate mt-0.5">Detected: {data.router.model}</p>
+                <h3 className="text-base font-bold text-white">Connect Modem / Extender</h3>
+                <p className="text-xs font-mono text-zinc-400 truncate mt-0.5">Detected: {cleanModel}</p>
               </div>
-              <button type="button" onClick={() => setShowModemLogin(false)} className="text-zinc-400 hover:text-white p-1">
+              <button type="button" onClick={() => setShowModemLogin(false)} className="btn-onyx-icon" aria-label="Close">
                 <X className="w-5 h-5" />
               </button>
             </div>
             <p className="text-sm text-zinc-400 leading-relaxed">
-              Works on Main Fiber Modems, standalone Routers, and Extender-Only Routers (Huawei, Tenda 11N/AC, OpenWrt, ZTE, TP-Link, FiberHome, ASUS, or Universal UPnP).
+              Use your router administrator login. This can differ from your Wi-Fi password.
             </p>
             {modemLoginErr && (
               <div className="rounded-xl bg-[#1c0d10] border border-[#451a22] px-4 py-3 text-sm text-red-400">
@@ -485,68 +461,72 @@ export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNa
             )}
             <div className="space-y-3.5">
               <div>
-                <label className="text-xs text-zinc-400 block mb-1.5">Router Brand / Driver</label>
-                <select
-                  className="onyx-input"
-                  value={modemCreds.driver}
-                  onChange={(e) => setModemCreds({ ...modemCreds, driver: e.target.value })}
-                >
-                  {DRIVER_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-xs text-zinc-400 block mb-1.5">Router Gateway IP</label>
-                <input
+                <label htmlFor="admin-username" className="text-xs text-zinc-400 block mb-1.5">Admin Username</label>
+                <input id="admin-username"
                   required
-                  className="onyx-input font-mono"
-                  placeholder="192.168.100.1 or 192.168.0.1"
-                  value={modemCreds.host}
-                  onChange={(e) => setModemCreds({ ...modemCreds, host: e.target.value })}
+                  className="onyx-input"
+                  placeholder="admin or root"
+                  value={modemCreds.username}
+                  onChange={(e) => setModemCreds({ ...modemCreds, username: e.target.value })}
                 />
               </div>
-              {modemCreds.driver !== 'universal' && (
-                <>
-                  <div>
-                    <label className="text-xs text-zinc-400 block mb-1.5">Admin Username</label>
-                    <input
-                      required
-                      className="onyx-input"
-                      placeholder="admin or root"
-                      value={modemCreds.username}
-                      onChange={(e) => setModemCreds({ ...modemCreds, username: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs text-zinc-400 block mb-1.5">Admin Password</label>
-                    <input
-                      required
-                      type="password"
-                      className="onyx-input"
-                      placeholder="Printed under your router"
-                      value={modemCreds.password}
-                      onChange={(e) => setModemCreds({ ...modemCreds, password: e.target.value })}
-                    />
-                  </div>
-                </>
-              )}
+              <div>
+                <label htmlFor="admin-password" className="text-xs text-zinc-400 block mb-1.5">Admin Password</label>
+                <input id="admin-password"
+                  required
+                  type="password"
+                  className="onyx-input"
+                  placeholder="Router password"
+                  value={modemCreds.password}
+                  onChange={(e) => setModemCreds({ ...modemCreds, password: e.target.value })}
+                />
+              </div>
+              <details className="space-y-3">
+                <summary className="py-2 text-sm text-zinc-300">Advanced connection settings</summary>
+                <div>
+                  <label htmlFor="router-brand-driver" className="text-xs text-zinc-400 block mb-1.5">Router brand</label>
+                  <select id="router-brand-driver"
+                    className="onyx-input"
+                    value={modemCreds.driver}
+                    onChange={(e) => setModemCreds({ ...modemCreds, driver: e.target.value })}
+                  >
+                    {DRIVER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="router-gateway-ip" className="text-xs text-zinc-400 block mb-1.5">Router address</label>
+                  <input id="router-gateway-ip"
+                    className="onyx-input font-mono"
+                    placeholder="192.168.100.1 or 192.168.0.1"
+                    value={modemCreds.host}
+                    onChange={(e) => setModemCreds({ ...modemCreds, host: e.target.value })}
+                  />
+                </div>
+              </details>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#18181f]">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-3 border-t border-[#18181f]">
               {routerConnected ? (
-                <button type="button" onClick={disconnectModem} className="btn-onyx-danger">
+                <button type="button" onClick={disconnectModem} className="btn-onyx-danger w-full sm:w-auto">
                   <LogOut className="w-4 h-4" /> Disconnect
                 </button>
-              ) : <span />}
-              <div className="flex items-center gap-2 ml-auto">
-                <button type="button" onClick={() => setShowModemLogin(false)} className="btn-onyx-secondary">Cancel</button>
+              ) : (
+                <span className="hidden sm:inline" />
+              )}
+              <div className="grid grid-cols-2 sm:flex items-center gap-2 sm:ml-auto">
+                <button type="button" onClick={() => setShowModemLogin(false)} className="btn-onyx-secondary">
+                  Cancel
+                </button>
                 <button type="submit" disabled={loggingIn} className="btn-onyx-primary">
-                  {loggingIn ? 'Connecting...' : 'Sign In & Sync'}
+                  {loggingIn ? 'Connecting...' : 'Connect'}
                 </button>
               </div>
             </div>
           </form>
-        </div>
+        </Sheet>
       )}
     </div>
   );
