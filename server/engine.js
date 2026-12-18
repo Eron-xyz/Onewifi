@@ -1,3 +1,4 @@
+import { pendingAccess, writeAccess } from './deviceAccess.js';
 import { approvalAlerts, approvalEnabled, reconcileApproval, recordStations, startApprovalScheduler } from './admission.js';
 import { db, getSetting, setSetting, addAuditLog, decryptLocalSecret, readWifi, encryptLocalSecret } from './db.js';
 import { getSystemIpConfig, scanLocalLan, runRealPing } from './networkTools.js';
@@ -85,9 +86,17 @@ async function expirePausedDevices() {
   for (const d of paused) {
     const ts = Date.parse(d.pause_until);
     if (!Number.isNaN(ts) && ts <= Date.now()) {
-      db.prepare('UPDATE devices SET pause_until = NULL, is_blocked = 0 WHERE id = ?').run(d.id);
+      if (!db.prepare('SELECT 1 FROM devices WHERE id = ? AND pause_until = ?').get(d.id, d.pause_until)) continue;
       const node = d.node_host ? db.prepare('SELECT id FROM managed_nodes WHERE host = ?').get(d.node_host) : null;
-      await blockManagedNodeMac(node?.id || null, d.mac_address, false, d.name).catch(() => {});
+      const hw = await writeAccess(d.mac_address, () =>
+        blockManagedNodeMac(node?.id || null, d.mac_address, false, d.name), d.pause_until);
+      if (!hw) continue;
+      if (!hw.hardwareApplied) {
+        addAuditLog('users', 'Auto-unblock pending', d.name, hw.hardwareMessage, 'warning', 'system');
+        continue;
+      }
+      if (!db.prepare('UPDATE devices SET pause_until = NULL, is_blocked = 0 WHERE id = ? AND pause_until = ?')
+        .run(d.id, d.pause_until).changes) continue;
       addAuditLog('users', 'Timed Pause Expired (Auto-Unblocked)', d.name, 'Restored Wi-Fi access', 'success', 'system');
     }
   }
@@ -540,15 +549,15 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
     }
 
     // 4. Sync exact Huawei Blocked MACs ONLY when driver is Huawei (on other modems, preserve OneWiFi's block state!)
-    if (huaweiRuntime.driver === 'huawei' && !approvalEnabled()) {
+    if (huaweiRuntime.driver === 'huawei' && synced?.filtersRead && !approvalEnabled()) {
       const blockedMacs = new Set([
         ...(synced?.macFilters || []).map((f) => f.mac),
         ...(synced?.wlanMacFilters || []).map((f) => f.mac),
       ]);
-      const currentDevs = db.prepare('SELECT id, mac_address, is_blocked FROM devices').all();
+      const currentDevs = db.prepare('SELECT id, mac_address, is_blocked FROM devices WHERE pause_until IS NULL').all();
       for (const d of currentDevs) {
         const blockedOnModem = blockedMacs.has(d.mac_address) ? 1 : 0;
-        if (d.is_blocked !== blockedOnModem) {
+        if (!pendingAccess(d.mac_address) && d.is_blocked !== blockedOnModem) {
           db.prepare('UPDATE devices SET is_blocked = ? WHERE id = ?').run(blockedOnModem, d.id);
         }
       }

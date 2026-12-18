@@ -1,3 +1,5 @@
+import { setZteAccess } from '../server/zteAccess.js';
+import { pendingAccess, writeAccess } from '../server/deviceAccess.js';
 import { syncWifi } from '../server/wifiSync.js';
 import { releaseHuaweiSession, logoutWarning } from '../server/huaweiLogout.js';
 import { pauseExpiry, portForward } from '../server/validation.js';
@@ -958,7 +960,7 @@ const session = {
   deviceInfo: null as { firmware: string; cpuPct: number | null; ramPct: number | null } | null,
   opticInfo: null as { txPowerDbm: string; rxPowerDbm: string; tempC: string; biasMa?: string } | null,
   macFilters: [] as { domain: string; mac: string }[],
-  wlanMacFilters: [] as { domain: string; mac: string }[],
+  wlanMacFilters: [] as { domain: string; mac: string; ssid?: string }[],
   upnpBase: '' as string,
   upnpCommonPath: '' as string,
   upnpConnPath: '' as string,
@@ -1874,16 +1876,7 @@ async function syncAllNative(triggerScan = false, isRetry = false): Promise<bool
       }
     }
 
-    if (macHtml) {
-      session.macFilters = parseHuaweiJsObjects(macHtml, 'stMacFilter')
-        .map((f) => ({ domain: f._args[0], mac: (getField(f, ['MACAddress', 'SourceMACAddress'], 1) || '').toUpperCase() }))
-        .filter((f) => f.mac.includes(':'));
-    }
-    if (wlanMacHtml) {
-      session.wlanMacFilters = parseHuaweiJsObjects(wlanMacHtml, ['stMacFilter', 'stWlanMacFilter'])
-        .map((f) => ({ domain: f._args[0], mac: (f._args.find((x) => /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(x)) || '').toUpperCase() }))
-        .filter((f) => f.mac.includes(':'));
-    }
+    const filtersRead = updateHuaweiFilters(macHtml, wlanMacHtml);
     const blockedSet = new Set([...session.macFilters.map((f) => f.mac), ...session.wlanMacFilters.map((f) => f.mac)]);
 
     if (devHtml) {
@@ -1932,8 +1925,8 @@ async function syncAllNative(triggerScan = false, isRetry = false): Promise<bool
           tx_rate_mbps: sta?.tx ?? 0,
           wifi_mode: sta?.mode || '',
           is_online: online ? 1 : 0,
-          is_blocked: blockedSet.has(mac) ? 1 : 0,
-          pause_until: blockedSet.has(mac) ? prev?.pause_until || null : null,
+          is_blocked: !filtersRead || pendingAccess(mac) || prev?.pause_until ? prev?.is_blocked || 0 : blockedSet.has(mac) ? 1 : 0,
+          pause_until: prev?.pause_until || null,
           max_down_mbps: prev?.max_down_mbps || 0,
           max_up_mbps: prev?.max_up_mbps || 0,
           priority_tier: prev?.priority_tier || 2,
@@ -1945,7 +1938,15 @@ async function syncAllNative(triggerScan = false, isRetry = false): Promise<bool
           seen.set(mac, { online, entry });
         }
       }
-      if (seen.size > 0) store.devices = Array.from(seen.values()).map((x) => x.entry);
+      // A successful block can remove the client from Huawei's station list.
+      if (seen.size > 0) {
+        for (const [mac, entry] of byMac) {
+          if (!seen.has(mac) && (entry.is_blocked || entry.pause_until || pendingAccess(mac))) {
+            seen.set(mac, { online: false, entry: { ...entry, is_online: 0 } });
+          }
+        }
+        store.devices = Array.from(seen.values()).map(x => x.entry);
+      }
     }
 
     if (ethHtml) {
@@ -2071,8 +2072,28 @@ async function syncAllNative(triggerScan = false, isRetry = false): Promise<bool
 // LIVE HARDWARE ACTIONS
 // =========================================================================
 
+function updateHuaweiFilters(macHtml: string | null, wlanMacHtml: string | null) {
+  if (!macHtml?.includes('stMacFilter') || !wlanMacHtml || !/st(?:Wlan)?MacFilter/i.test(wlanMacHtml)) return false;
+  session.macFilters = parseHuaweiJsObjects(macHtml, 'stMacFilter')
+    .map((f) => ({ domain: f._args[0], mac: (getField(f, ['MACAddress', 'SourceMACAddress'], 1) || '').toUpperCase() }))
+    .filter((f) => f.mac.includes(':'));
+  session.wlanMacFilters = parseHuaweiJsObjects(wlanMacHtml, ['stMacFilter', 'stWlanMacFilter'])
+    .map((f) => ({ domain: f._args[0], ssid: f._args.find(a => /^SSID-\d+$/.test(a)), mac: (f._args.find((x) => /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(x)) || '').toUpperCase() }))
+    .filter((f) => f.mac.includes(':'));
+  return true;
+}
+
+async function refreshHuaweiFilters() {
+  const base = 'http://' + session.host;
+  const [lan, wifi] = await Promise.all([
+    huaweiGetRaw(base, '/html/bbsp/macfilter/macfilter.asp', session.cookies),
+    huaweiGetRaw(base, '/html/bbsp/wlanmacfilter/wlanmacfilter.asp', session.cookies),
+  ]);
+  return updateHuaweiFilters(lan, wifi);
+}
+
 async function applyMacBlockNative(macAddress: string, shouldBlock: boolean, name = '') {
-  if (!session.connected && !(await ensureConnected())) {
+  if (!macAddress || (!session.connected && !(await ensureConnected()))) {
     return { hardwareApplied: false, hardwareMessage: 'Connect your router admin login first.' };
   }
   const mac = macAddress.toUpperCase();
@@ -2122,42 +2143,36 @@ async function applyMacBlockNative(macAddress: string, shouldBlock: boolean, nam
     };
   }
 
-  if (session.driver !== 'huawei') {
-    return {
-      hardwareApplied: true,
-      hardwareMessage: `${shouldBlock ? 'Blocked' : 'Unblocked'} ${name || mac} on ${session.brandLabel}.`,
-    };
+  if (session.driver !== 'huawei' || !await refreshHuaweiFilters()) {
+    return { hardwareApplied: false, hardwareMessage: 'MAC filters unavailable.' };
   }
 
   const page = '/html/bbsp/userdevinfo/userdevinfosmart.asp';
   if (shouldBlock) {
-    await huaweiPostCgi(
+    const policy = await huaweiPostCgi(
       `/setajax.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=${page}`,
       { 'x.MacFilterRight': '1', 'x.MacFilterPolicy': '0', 'x.WlanMacFilterRight': '1', 'x.WlanMacFilterPolicy': '0' },
       page
     );
-    const rLan = await huaweiPostCgi(`/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=${page}`, { 'x.SourceMACAddress': mac }, page);
-    let wOk = false;
+    if (!session.macFilters.some(f => f.mac === mac)) await huaweiPostCgi(`/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=${page}`, { 'x.SourceMACAddress': mac }, page);
     const ssidNames = Array.from(
       new Set(['SSID-1', 'SSID-5', ...store.wifiNetworks.map((w) => `SSID-${w.wlan_instance || 1}`)])
     );
     for (const ssid of ssidNames) {
-      const rW = await huaweiPostCgi(`/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=${page}`, { 'x.SSIDName': ssid, 'x.SourceMACAddress': mac, 'x.Enable': '1' }, page);
-      if (rW.ok) wOk = true;
+      if (session.wlanMacFilters.some(f => f.mac === mac && f.ssid === ssid)) continue;
+      await huaweiPostCgi(`/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=${page}`, { 'x.SSIDName': ssid, 'x.SourceMACAddress': mac, 'x.Enable': '1' }, page);
     }
-    await syncAllNative(false).catch(() => {});
-    const verified = session.macFilters.some((f) => f.mac === mac) || session.wlanMacFilters.some((f) => f.mac === mac);
-    return { hardwareApplied: verified || rLan.ok || wOk, hardwareMessage: verified ? `Blocked ${name || mac} LIVE on Huawei Modem!` : `Block command sent (${rLan.message})` };
+    const verified = policy.ok && await refreshHuaweiFilters() && session.macFilters.some(f => f.mac === mac) &&
+      ssidNames.every(ssid => session.wlanMacFilters.some(f => f.mac === mac && f.ssid === ssid));
+    return { hardwareApplied: verified, hardwareMessage: verified ? 'Huawei block verified.' : 'Block could not be verified.' };
   } else {
-    await syncAllNative(false).catch(() => {});
     for (const f of session.macFilters.filter((x) => x.mac === mac)) {
       await huaweiPostCgi(`/delajax.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=${page}`, { [f.domain]: '' }, page);
     }
     for (const wf of session.wlanMacFilters.filter((x) => x.mac === mac)) {
       await huaweiPostCgi(`/delajax.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=${page}`, { [wf.domain]: '' }, page);
     }
-    await syncAllNative(false).catch(() => {});
-    const still = session.macFilters.some((f) => f.mac === mac) || session.wlanMacFilters.some((f) => f.mac === mac);
+    const still = !await refreshHuaweiFilters() || session.macFilters.some((f) => f.mac === mac) || session.wlanMacFilters.some((f) => f.mac === mac);
     return { hardwareApplied: !still, hardwareMessage: !still ? `Unblocked ${name || mac} LIVE on Huawei Modem!` : 'Could not remove all MAC filter entries.' };
   }
 }
@@ -2244,26 +2259,17 @@ async function applySecondaryNodeMacBlock(node: StoredNode, macAddress: string, 
       if (!zc.ok || !zc.sess) return { hardwareApplied: false, hardwareMessage: '' };
       const sess = zc.sess;
       await nativeHttp({ url: `http://${node.host}/?_type=menuView&_tag=wlanAdvanced&Menu3Location=0`, headers: { Cookie: cookieHeader(sess.cookies), Referer: `http://${node.host}/` }, timeoutMs: 4500 });
-      const rulesRes = await nativeHttp({ url: `http://${node.host}/?_type=menuData&_tag=wlan_macfilterrule_lua.lua&_=${Date.now()}`, headers: { Cookie: cookieHeader(sess.cookies), Referer: `http://${node.host}/` }, timeoutMs: 4500 });
-      const rules = parseZteXmlNative(rulesRes.body, 'OBJ_ACLCFG_ID');
-      if (shouldBlock) {
-        for (const apId of ['DEV.WIFI.AP1', 'DEV.WIFI.AP5']) {
-          await zteNativePost(sess, 'wlanAdvanced', 'wlan_macfilteraclpolicy_lua.lua', { IF_ACTION: 'Apply', _InstID: apId, ACLPolicy: 'Ban' }).catch(() => {});
+      const verified = await setZteAccess(mac, shouldBlock, async (tag: string, object: string) => {
+        const response = await nativeHttp({
+          url: baseUrl + '/?_type=menuData&_tag=' + tag + '&_=' + Date.now(),
+          headers: { Cookie: cookieHeader(sess.cookies), Referer: baseUrl + '/' }, timeoutMs: 4500,
+        });
+        if (!response.body.includes('<' + object + '>') || !response.body.includes('</' + object + '>')) {
+          throw new Error('ZTE filter readback unavailable');
         }
-        let anyOk = false;
-        const safeName = (name || 'Blocked').replace(/[^A-Za-z0-9 _-]/g, '').slice(0, 24) || 'Blocked';
-        for (const apId of ['DEV.WIFI.AP1', 'DEV.WIFI.AP5']) {
-          if (rules.some((r) => (r.MACAddress || '').toUpperCase() === mac && r.Interface === apId)) { anyOk = true; continue; }
-          const r = await zteNativePost(sess, 'wlanAdvanced', 'wlan_macfilterrule_lua.lua', { IF_ACTION: 'Apply', _InstID: '-1', Name: safeName, Interface: apId, MACAddress: mac.toLowerCase() });
-          if (r.ok) anyOk = true;
-        }
-        return { hardwareApplied: anyOk, hardwareMessage: anyOk ? `Blocked ${name || mac} LIVE on ${node.name}!` : '' };
-      } else {
-        for (const rule of rules.filter((r) => (r.MACAddress || '').toUpperCase() === mac)) {
-          await zteNativePost(sess, 'wlanAdvanced', 'wlan_macfilterrule_lua.lua', { IF_ACTION: 'Delete', _InstID: rule._InstID }).catch(() => {});
-        }
-        return { hardwareApplied: true, hardwareMessage: `Unblocked ${name || mac} LIVE on ${node.name}!` };
-      }
+        return parseZteXmlNative(response.body, object);
+      }, (tag: string, fields: Record<string, string>) => zteNativePost(sess, 'wlanAdvanced', tag, fields));
+      return { hardwareApplied: verified, hardwareMessage: verified ? 'ZTE access verified.' : 'ZTE access unconfirmed.' };
     }
   } catch {}
   return { hardwareApplied: false, hardwareMessage: '' };
@@ -2284,16 +2290,31 @@ async function blockNativeNodeMac(nodeId: number | null | undefined, macAddress:
     const r = await applySecondaryNodeMacBlock(n, macAddress, shouldBlock, name).catch(() => ({ hardwareApplied: false, hardwareMessage: '' }));
     if (r.hardwareApplied) appliedExt.push(`${n.name} (${n.host})`);
   }
-  const action = shouldBlock ? 'Blocked' : 'Unblocked';
+  const applied = primaryRes.hardwareApplied && appliedExt.length === secondaryNodes.length;
   return {
-    hardwareApplied: Boolean(appliedExt.length > 0 || primaryRes.hardwareApplied),
-    hardwareMessage:
-      appliedExt.length > 0 && primaryRes.hardwareApplied
-        ? `${action} ${name || macAddress} LIVE on Main Modem & ${appliedExt.join(', ')}!`
-        : appliedExt.length > 0
-        ? `${action} ${name || macAddress} LIVE on ${appliedExt.join(', ')}!`
-        : primaryRes.hardwareMessage,
+    hardwareApplied: applied,
+    hardwareMessage: applied ? (shouldBlock ? 'Blocked ' : 'Unblocked ') + (name || macAddress) + ' on all routers.' : 'Access update incomplete.',
   };
+}
+
+async function expireNativePauses(now: number) {
+  for (const d of store.devices) {
+    const expiry = d.pause_until;
+    if (!expiry || !(Date.parse(expiry) <= now)) continue;
+    if (!store.devices.some(item => item.mac_address === d.mac_address && item.pause_until === expiry)) continue;
+    const owner = d.node_host ? store.nodes.find(n => n.host === d.node_host) : null;
+    const hw = await writeAccess(d.mac_address, () => blockNativeNodeMac(owner?.id, d.mac_address, false, d.name), expiry);
+    const current = store.devices.find(item => item.id === d.id && item.mac_address === d.mac_address);
+    if (!hw || !current || current.pause_until !== expiry) continue;
+    if (!hw.hardwareApplied) {
+      addLog('users', 'Auto-unblock pending', current.name, hw.hardwareMessage, 'warning');
+      continue;
+    }
+    current.pause_until = null;
+    current.is_blocked = 0;
+    saveStore();
+    addLog('users', 'Timed Pause Expired', current.name, 'Auto-unblocked', 'success');
+  }
 }
 
 async function runNativeSpeedTest(): Promise<SpeedTestResult> {
@@ -2578,15 +2599,7 @@ async function tickNativeTelemetry() {
       }
     }
 
-    for (const d of store.devices) {
-      if (d.pause_until && Date.parse(d.pause_until) <= now) {
-        d.pause_until = null;
-        d.is_blocked = 0;
-        saveStore();
-        await applyMacBlockNative(d.mac_address, false, d.name).catch(() => {});
-        addLog('users', 'Timed Pause Expired', d.name, 'Auto-unblocked', 'success');
-      }
-    }
+    await expireNativePauses(now);
 
     const gw = store.router.lan_ip || '192.168.100.1';
     const asic = await pollAsicTraffic().catch(() => null);
@@ -3356,23 +3369,28 @@ async function dispatchNativeApi<T = unknown>(pathStr: string, options: RequestI
       nextBlocked = nextPause ? 1 : 0;
     }
 
-    if (body.name !== undefined) dev.name = String(body.name).trim() || dev.name;
-    dev.is_blocked = nextBlocked;
-    dev.pause_until = nextPause;
-    saveStore();
-
-    let hw = { hardwareApplied: true, hardwareMessage: `Saved changes for ${dev.name}.` };
-    if (nextBlocked !== prevBlocked || pauseChanged) {
+    if (!nextBlocked) nextPause = null;
+    const name = body.name !== undefined ? String(body.name).trim() || dev.name : dev.name;
+    let hw = { hardwareApplied: true, hardwareMessage: 'Saved changes for ' + name + '.' };
+    if (nextBlocked !== prevBlocked || pauseChanged || nextPause !== dev.pause_until) {
       const ownerNode = dev.node_host ? store.nodes.find((n) => n.host === dev.node_host) : null;
-      hw = await blockNativeNodeMac(ownerNode?.id, dev.mac_address, nextBlocked === 1, dev.name);
+      hw = await writeAccess(dev.mac_address, () => blockNativeNodeMac(ownerNode?.id, dev.mac_address, nextBlocked === 1, name));
+      if (!hw.hardwareApplied) {
+        addLog('users', 'Access update failed', dev.name, hw.hardwareMessage, 'warning');
+        throw new Error(hw.hardwareMessage);
+      }
       if (pauseChanged && Number(body.pause_minutes) > 0 && hw.hardwareApplied) {
         hw.hardwareMessage = `Paused ${dev.name} for ${body.pause_minutes} min LIVE on router!`;
       } else if (pauseChanged && Number(body.pause_minutes) === 0 && hw.hardwareApplied) {
         hw.hardwareMessage = `Resumed ${dev.name} LIVE on router!`;
       }
     }
+    const current = store.devices.find(d => d.id === id && d.mac_address === dev.mac_address);
+    if (!current) throw new Error('Device changed. Refresh and retry.');
+    Object.assign(current, { name, is_blocked: nextBlocked, pause_until: nextPause });
+    saveStore();
     addLog('users', nextBlocked !== prevBlocked ? (nextBlocked ? 'Blocked User' : 'Unblocked User') : 'Updated User', dev.name, hw.hardwareMessage, nextBlocked ? 'warning' : 'info');
-    return { ...dev, ...hw } as T;
+    return { ...current, ...hw } as T;
   }
 
   if (devMatch && method === 'DELETE') {

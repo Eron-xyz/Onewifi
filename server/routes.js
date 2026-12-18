@@ -1,3 +1,4 @@
+import { writeAccess } from './deviceAccess.js';
 import { approvalAlerts, approvalEnabled, approvalView, configureApproval, decideAccess, localAdmin } from './admission.js';
 import { pauseExpiry, portForward } from './validation.js';
 import express from 'express';
@@ -466,18 +467,19 @@ export function createApiRouter() {
       notes: b.notes !== undefined ? String(b.notes) : existing.notes,
     };
 
-    db.prepare(`
-      UPDATE devices SET name=?, is_blocked=?, pause_until=?, max_down_mbps=?, max_up_mbps=?, priority_tier=?, notes=?
-      WHERE id=?
-    `).run(next.name, next.is_blocked, next.pause_until, next.max_down_mbps, next.max_up_mbps, next.priority_tier, next.notes, id);
-
     let hw = { hardwareApplied: false, hardwareMessage: '' };
-    const blockStateChanged = nextBlocked !== existing.is_blocked;
+    if (!nextBlocked) next.pause_until = null;
+    const blockStateChanged = nextBlocked !== existing.is_blocked || next.pause_until !== existing.pause_until;
     if (blockStateChanged || pauseChanged) {
       const ownerNode = existing.node_host
         ? db.prepare('SELECT id FROM managed_nodes WHERE host = ?').get(existing.node_host)
         : null;
-      hw = await blockManagedNodeMac(ownerNode?.id || null, existing.mac_address, nextBlocked === 1, next.name);
+      hw = await writeAccess(existing.mac_address, () =>
+        blockManagedNodeMac(ownerNode?.id || null, existing.mac_address, nextBlocked === 1, next.name));
+      if (!hw.hardwareApplied) {
+        addAuditLog('users', 'Access update failed', existing.name, hw.hardwareMessage, 'warning', req.user.username);
+        return res.status(502).json({ ...hw, error: hw.hardwareMessage });
+      }
       if (pauseChanged && Number(b.pause_minutes) > 0 && hw.hardwareApplied) {
         hw.hardwareMessage = `Paused ${next.name} for ${b.pause_minutes} min LIVE on router (auto-unblocks automatically)!`;
       } else if (pauseChanged && Number(b.pause_minutes) === 0 && hw.hardwareApplied) {
@@ -492,6 +494,11 @@ export function createApiRouter() {
           'Converge Huawei EG8041X7-10 (COV2) firmware does not support per-IP Mbps caps — use Block or Timed Pause to cut/limit access live on hardware.',
       };
     }
+
+    db.prepare(`
+      UPDATE devices SET name=?, is_blocked=?, pause_until=?, max_down_mbps=?, max_up_mbps=?, priority_tier=?, notes=?
+      WHERE id=?
+    `).run(next.name, next.is_blocked, next.pause_until, next.max_down_mbps, next.max_up_mbps, next.priority_tier, next.notes, id);
 
     addAuditLog(
       'users',

@@ -1298,10 +1298,7 @@ export async function applyHuaweiMacBlock(macAddress, shouldBlock, deviceName = 
     return blockZteMac(s.host, s.cookies, macAddress, shouldBlock, s.meta || {}, deviceName);
   }
   if (s.driver !== 'huawei') {
-    return {
-      hardwareApplied: true,
-      hardwareMessage: `${shouldBlock ? 'Blocked' : 'Unblocked'} ${deviceName || macAddress} on ${s.brandLabel || 'Router'}.`,
-    };
+    return { hardwareApplied: false, hardwareMessage: 'Router does not support MAC filtering.' };
   }
   const mac = String(macAddress || '').toUpperCase();
   const page = '/html/bbsp/userdevinfo/userdevinfosmart.asp';
@@ -1332,18 +1329,16 @@ export async function applyHuaweiMacBlock(macAddress, shouldBlock, deviceName = 
       return { verified, hardwareApplied: verified };
     }
 
-    let wlanOk = false;
     const ssidNames = Array.from(
       new Set(['SSID-1', 'SSID-5', ...(s.wifiRadios || []).map((w) => `SSID-${w.instance || 1}`)])
     );
     for (const ssidName of ssidNames) {
       if (s.wlanMacFilters.some(f => f.mac === mac && f.ssid === ssidName)) continue;
-      const rW = await huaweiPostCgi(
+      await huaweiPostCgi(
         `/addajax.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=${page}`,
         { 'x.SSIDName': ssidName, 'x.SourceMACAddress': mac, 'x.Enable': '1' },
         page
       );
-      if (rW.ok) wlanOk = true;
     }
 
     const check = await syncHuaweiLiveData().catch(() => null);
@@ -1351,7 +1346,7 @@ export async function applyHuaweiMacBlock(macAddress, shouldBlock, deviceName = 
       ssidNames.every(ssid => check.wlanMacFilters.some(f => f.mac === mac && f.ssid === ssid)));
     return {
       verified,
-      hardwareApplied: verified || rLan.ok || wlanOk,
+      hardwareApplied: verified,
       hardwareMessage: verified
         ? `Blocked ${deviceName || mac} LIVE on Huawei Modem (LAN + Wi-Fi Blacklist verified)!`
         : `Block command sent (${rLan.message})`,
@@ -1374,10 +1369,11 @@ export async function applyHuaweiMacBlock(macAddress, shouldBlock, deviceName = 
     }
     const check = await syncHuaweiLiveData().catch(() => null);
     const stillBlocked = s.macFilters.some((f) => f.mac === mac) || s.wlanMacFilters.some((f) => f.mac === mac);
+    const verified = Boolean(check?.filtersRead && ok && !stillBlocked);
     return {
-      verified: Boolean(check?.filtersRead && ok && !stillBlocked),
-      hardwareApplied: Boolean(check && ok && !stillBlocked),
-      hardwareMessage: !stillBlocked
+      verified,
+      hardwareApplied: verified,
+      hardwareMessage: verified
         ? `Unblocked ${deviceName || mac} LIVE on Huawei Modem (verified removed)!`
         : 'Could not remove all MAC filter entries on modem.',
     };

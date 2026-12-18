@@ -11,6 +11,24 @@ import express from 'express';
 import ts from 'typescript';
 import { pauseExpiry, portForward } from '../server/validation.js';
 import { radioPassword, syncWifi } from '../server/wifiSync.js';
+import { pendingAccess, writeAccess } from '../server/deviceAccess.js';
+
+test('a pending manual update prevents overlapping timer writes and permits recovery after a timeout', async () => {
+  const mac = '02:00:00:00:00:AB';
+  let fail;
+  const request = writeAccess(mac, () => new Promise((_, reject) => { fail = reject; }));
+  let attempts = 0;
+  const write = async () => { attempts++; return { hardwareApplied: true }; };
+  assert.equal(await writeAccess(mac.toLowerCase(), write, 'expired'), null);
+  assert.equal((await writeAccess(mac, write)).hardwareApplied, false);
+  assert.equal(attempts, 0);
+  fail(new Error('Dummy timeout'));
+  assert.equal((await request).hardwareApplied, false);
+  assert.equal(pendingAccess(mac), true);
+  assert.equal((await writeAccess(mac, write)).hardwareApplied, true);
+  assert.equal(attempts, 1);
+  assert.equal(pendingAccess(mac), false);
+});
 
 test('Huawei distinguishes a failed login from an unavailable device list', async t => {
   const dir = mkdtempSync(join(import.meta.dirname, 'huawei-'));
@@ -472,8 +490,28 @@ test('Android lock blocks access before login and after a password change', asyn
         this.value = value;
       },
     };
-  ` + code.replace(/const OneWifiNative = registerPlugin.*?;/, 'const OneWifiNative = storage;') + '\nexport { session };');
-  const { handleNativeApi, legacy, storage, session } = await import(pathToFileURL(module).href);
+  ` + code.replace(/const OneWifiNative = registerPlugin.*?;/, 'const OneWifiNative = storage;') + `
+    export { session, store, expireNativePauses };
+    export const dummy = { primary: false, secondary: false, writes: [] };
+    const filters = new Map();
+    huaweiGetRaw = async (_, path) => {
+      if (!dummy.primary) return null;
+      const wifi = path.includes('wlanmacfilter');
+      return 'function stMacFilter() {}' + Array.from(filters, ([key, mac]) =>
+        wifi === (key !== 'lan') ? "new stMacFilter('" + key + "','" + mac + "')" : '').join(';');
+    };
+    huaweiPostCgi = async (path, form) => {
+      if (path.startsWith('/add')) filters.set(form['x.SSIDName'] || 'lan', form['x.SourceMACAddress']);
+      if (path.startsWith('/del')) for (const key of Object.keys(form)) filters.delete(key);
+      return { ok: true };
+    };
+    applySecondaryNodeMacBlock = async (_, mac, deny) => {
+      dummy.writes.push(deny);
+      if (!dummy.secondary) throw Error('Dummy extender offline');
+      return { hardwareApplied: true };
+    };
+  `);
+  const { handleNativeApi, legacy, storage, session, expireNativePauses, dummy } = await import(pathToFileURL(module).href);
   await assert.rejects(handleNativeApi('/bootstrap'), /Storage unavailable/);
   assert.equal(legacy.size, 2);
   storage.fail = false;
@@ -489,6 +527,44 @@ test('Android lock blocks access before login and after a password change', asyn
   await assert.rejects(handleNativeApi('/bootstrap'), /UNAUTHORIZED/);
   await send('/auth/login', { username: 'admin', password: 'test-password' });
   await assert.rejects(handleNativeApi('/unknown'), /unavailable/);
+  await t.test('Android retries partial access writes and expired pauses across both routers', async t => {
+    const { store } = await import(pathToFileURL(module).href);
+    const d = { id: 99, name: 'Dummy', mac_address: '02:00:00:00:00:99', is_blocked: 0, pause_until: null };
+    Object.assign(session, { connected: true, driver: 'huawei', host: 'main.test' });
+    store.devices.push(d);
+    store.nodes.push({ id: 99, host: 'dummy.test', password: 'dummy' });
+    const patch = body => send('/devices/99', body, 'PATCH');
+    dummy.primary = true;
+    await assert.rejects(patch({ is_blocked: true }), /confirm access/);
+    assert.equal(d.is_blocked, 0);
+    dummy.secondary = true;
+    await patch({ is_blocked: true });
+    assert.equal(d.is_blocked, 1);
+    dummy.primary = false;
+    await assert.rejects(patch({ is_blocked: false }), /confirm access/);
+    assert.equal(d.is_blocked, 1);
+    dummy.primary = true;
+    await patch({ is_blocked: false });
+    assert.equal(d.is_blocked, 0);
+    await patch({ pause_minutes: 5 });
+    const expiry = d.pause_until;
+    assert.ok(expiry);
+    dummy.secondary = false;
+    const now = Date.parse(expiry) + 1;
+    await expireNativePauses(now);
+    assert.equal(d.is_blocked, 1);
+    assert.equal(d.pause_until, expiry);
+    dummy.secondary = true;
+    await expireNativePauses(now);
+    assert.equal(d.is_blocked, 1);
+    t.mock.method(Date, 'now', () => now + 31000);
+    await expireNativePauses(now + 31000);
+    assert.equal(d.is_blocked, 0);
+    assert.equal(d.pause_until, null);
+    assert.deepEqual(dummy.writes, [true, true, false, false, true, false, false]);
+    store.devices.pop();
+    store.nodes.pop();
+  });
   await t.test('Android logout retains the session cookies for the two requests only', async () => {
     const requests = [];
     storage.httpRequest = async request => {
@@ -617,6 +693,7 @@ test('approval mode enforces access on simulated Huawei and ZTE radios, retries,
   patch('liveModem.js', source => source.replace('async function huaweiGetRaw(', 'async function unusedGet(') + `
     async function huaweiGetRaw() { return "new stAssociatedDevice('WLANConfiguration.1','02:00:00:00:00:05')"; }
   `);
+  patch('engine.js', source => source + '\nexport { expirePausedDevices };');
   patch('nodeManager.js', source => source + "\nnodeSessions.set('ext.test', {connected:true, driver:'zte'});\n");
   patch('universalModems.js', source => source.replace('async function zteFetch(', 'async function unusedFetch(')
     .replace('async function ztePostLua(', 'async function unusedLua(')
@@ -667,6 +744,57 @@ test('approval mode enforces access on simulated Huawei and ZTE radios, retries,
   assert.equal(approvalEnabled(), false);
   await reconcileApproval();
   verify(false);
+  await t.test('manual block, unblock and expired pause require confirmation and allow retries', async t => {
+    const { createApiRouter } = await load('routes.js');
+    const { expirePausedDevices } = await load('engine.js');
+    const api = express().use(express.json()).use(createApiRouter()).listen(0, '127.0.0.1');
+    t.after(() => api.close());
+    await new Promise(resolve => api.once('listening', resolve));
+    const patchDevice = async (body, status) => {
+      const res = await fetch('http://127.0.0.1:' + api.address().port + '/devices/2', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      assert.equal(res.status, status, data.error);
+      assert.equal(data.hardwareApplied, status === 200);
+    };
+    secondary.partial = true;
+    await patchDevice({ is_blocked: true }, 502);
+    assert.equal(device(2).is_blocked, 0);
+    secondary.partial = false;
+    await patchDevice({ is_blocked: true }, 200);
+    verify(true);
+    primary.filtersRead = false;
+    await patchDevice({ is_blocked: false }, 502);
+    assert.equal(device(2).is_blocked, 1);
+    primary.filtersRead = true;
+    await patchDevice({ is_blocked: false }, 200);
+    verify(false);
+    primary.filtersRead = false;
+    await patchDevice({ pause_minutes: 5 }, 502);
+    assert.equal(device(2).pause_until, null);
+    primary.filtersRead = true;
+    await patchDevice({ pause_minutes: 5 }, 200);
+    verify(true);
+    const expiry = device(2).pause_until;
+    let now = Date.parse(expiry) + 1;
+    t.mock.method(Date, 'now', () => now);
+    primary.filtersRead = false;
+    await expirePausedDevices();
+    assert.equal(device(2).pause_until, expiry);
+    assert.equal(device(2).is_blocked, 1);
+    const latest = () => db.prepare('SELECT action FROM audit_logs ORDER BY id DESC LIMIT 1').get().action;
+    assert.equal(latest(), 'Auto-unblock pending');
+    primary.filtersRead = true;
+    await expirePausedDevices();
+    assert.equal(device(2).is_blocked, 1);
+    now += 31000;
+    await expirePausedDevices();
+    assert.equal(device(2).pause_until, null);
+    assert.equal(device(2).is_blocked, 0);
+    assert.match(latest(), /Auto-Unblocked/);
+    verify(false);
+  });
   assert.throws(() => configureApproval(true, []));
   await t.test('a newly detected dummy client is denied on both simulated access points until approved', async () => {
     const { recordStations } = await load('admission.js');
