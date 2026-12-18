@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import { originGuard } from '../server/origins.js';
 import assert from 'node:assert/strict';
@@ -10,6 +11,239 @@ import express from 'express';
 import ts from 'typescript';
 import { pauseExpiry, portForward } from '../server/validation.js';
 import { radioPassword, syncWifi } from '../server/wifiSync.js';
+
+test('Huawei distinguishes a failed login from an unavailable device list', async t => {
+  const dir = mkdtempSync(join(import.meta.dirname, 'huawei-'));
+  cpSync(new URL('../server/', import.meta.url), join(dir, 'server'), { recursive: true });
+  const load = file => import(pathToFileURL(join(dir, 'server', file)).href);
+  const { db } = await load('db.js');
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const { connectHuaweiModem, syncHuaweiLiveData } = await load('liveModem.js');
+  let login, devices, stationPage, portPage, tokens = 0, attempts = 0;
+  let dashboard = '', sentSession = false;
+  let tokenResponse = 'fixture', deviceReads = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/login.cgi') || url.endsWith('/GetRandCount.asp')) {
+      assert.equal(options.headers.Origin, 'http://router.invalid');
+      assert.equal(options.redirect, 'manual');
+    }
+    if (url.endsWith('/index.asp')) {
+      sentSession = options.headers.Cookie.includes('id=script-session');
+      return new Response(dashboard);
+    }
+    if (url.endsWith('/login.cgi')) {
+      attempts++;
+      return login;
+    }
+    if (url.endsWith('/GetRandCount.asp')) {
+      tokens++;
+      assert.equal(options.headers['X-Requested-With'], 'XMLHttpRequest');
+      return new Response(tokenResponse);
+    }
+    if (url.endsWith('/GetLanUserDevInfo.asp')) {
+      deviceReads++;
+      return devices.clone();
+    }
+    if (url.endsWith('/getassociateddeviceinfo.asp')) return new Response(stationPage);
+    if (url.endsWith('/ethinfo.asp')) return new Response(portPage);
+    if (url.includes('/html/')) return new Response('', { status: 403 });
+    return new Response('fixture');
+  });
+  const connect = () => connectHuaweiModem('router.invalid', 'test', 'test', { driver: 'huawei', skipSync: true, manual: true });
+  for (const [response, expected] of [
+    [new Response("LockLeftTime = '30'; FailStat = '1'"), /locked for 30s/],
+    [new Response("FailStat = '1'"), /failed login/],
+    [new Response(null, { status: 302, headers: { Location: '/login.asp' } }), /redirected/],
+    [new Response(''), /could not verify/],
+  ]) {
+    login = response;
+    devices = new Response('', { status: 403 });
+    const result = await connect();
+    assert.equal(result.ok, false);
+    assert.match(result.error, expected);
+  }
+  login = new Response("FailStat = '0'");
+  devices = new Response("new USERDevice('host','192.0.2.1','02:00:00:00:00:01')");
+  assert.equal((await connect()).ok, true);
+  const session = () => new Response(null, { status: 302, headers: {
+    Location: '/index.asp', 'Set-Cookie': 'Cookie=body:Language:english:id=fixture; Path=/',
+  } });
+  devices = new Response('Forbidden', { status: 403 });
+  stationPage = "new stAssociatedDevice('WLANConfiguration.1','02:00:00:00:00:05')";
+  login = new Response('');
+  assert.equal((await connect()).ok, false);
+  login = session();
+  const result = await connectHuaweiModem('router.invalid', 'test', 'test', { driver: 'huawei', manual: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.synced.clients[0].mac, '02:00:00:00:00:05');
+  assert.equal(result.synced.connected, true);
+  assert.equal((await syncHuaweiLiveData({ triggerArp: true })).connected, true);
+  login = session();
+  stationPage = '<html>txt_Username login.cgi</html>';
+  devices = new Response('<html>Access denied</html>');
+  assert.equal((await connect()).ok, false);
+  login = session();
+  portPage = "new GEInfo('LANPort.1','1','2','1')";
+  assert.equal((await connect()).ok, true);
+  portPage = '';
+  devices = new Response('', { status: 403 });
+  stationPage = '';
+  const script = () => new Response(`<script>document.cookie = 'Cookie=body:Language:english:id=script-session;path=/';window.location.href='/index.asp';</script>`);
+  login = script();
+  dashboard = 'var UserLevel = 1; function logout() {}';
+  assert.equal((await connect()).ok, true);
+  assert.equal(sentSession, true);
+  assert.equal((await syncHuaweiLiveData()).connected, true);
+  login = script();
+  dashboard = 'txt_Username login.cgi function logout() {} var UserLevel = 1;';
+  assert.equal((await connect()).ok, false);
+  login = new Response("window.location.replace('/login.asp')");
+  assert.match((await connect()).error, /redirected/);
+  const before = deviceReads;
+  login = new Response("var target = '/login.asp'; window.location.href = target;");
+  assert.match((await connect()).error, /without a session/);
+  assert.equal(deviceReads, before);
+  assert.equal(attempts, 13);
+  assert.equal(tokens, attempts);
+  tokenResponse = '<html>Sign in</html>';
+  assert.equal((await connect()).ok, false);
+  assert.equal(attempts, 13);
+});
+
+test('Huawei sends one challenge per sign-in and stops on a 200 Failed page', async t => {
+  const dir = mkdtempSync(join(import.meta.dirname, 'huawei-http-'));
+  cpSync(new URL('../server/', import.meta.url), join(dir, 'server'), { recursive: true });
+  const load = file => import(pathToFileURL(join(dir, 'server', file)).href);
+  const { db } = await load('db.js');
+  const { connectStandaloneHuawei, connectHuaweiModem } = await load('liveModem.js');
+  const paths = [];
+  let accepted = false;
+  const router = createServer(async (req, res) => {
+    paths.push(req.url);
+    if (req.url === '/asp/GetRandCount.asp') {
+      res.setHeader('Set-Cookie', 'challenge=test; Path=/');
+      return res.end('a'.repeat(64));
+    }
+    if (req.url === '/login.cgi') {
+      let text = '';
+      for await (const chunk of req) text += chunk;
+      const form = new URLSearchParams(text);
+      if (req.method !== 'POST' || !req.headers.cookie?.includes('challenge=test') ||
+          form.get('UserName') !== 'fixture' || form.get('PassWord') !== 'dGVzdA==' ||
+          form.get('x.X_HW_Token') !== 'a'.repeat(64)) return res.writeHead(400).end();
+      if (!accepted) return res.end('<title>Failed</title><script>var target="login.asp";top.location.replace(target)</script>');
+      return res.writeHead(302, { Location: '/index.asp', 'Set-Cookie': 'Cookie=body:Language:english:id=demo; Path=/' }).end();
+    }
+    if (req.url === '/index.asp' && req.headers.cookie?.includes('id=demo')) {
+      return res.end('var UserLevel=1; function logout() {}');
+    }
+    res.writeHead(403).end();
+  });
+  t.after(() => {
+    router.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise(resolve => router.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + router.address().port;
+  const first = connectStandaloneHuawei(host, 'fixture', 'test');
+  assert.equal((await connectStandaloneHuawei(host, 'other', 'other')).busy, true);
+  assert.match((await first).error, /declined the sign-in/);
+  assert.deepEqual(paths, ['/asp/GetRandCount.asp', '/login.cgi']);
+  accepted = true;
+  assert.match((await connectStandaloneHuawei(host, 'fixture', 'test')).error, /paused/);
+  assert.equal(paths.length, 2);
+  assert.equal((await connectStandaloneHuawei(host, 'fixture', 'test', { manual: true })).ok, true);
+  const previous = process.env.ONEWIFI_MANUAL_LOGIN;
+  try {
+    process.env.ONEWIFI_MANUAL_LOGIN = '1';
+    paths.length = 0;
+    assert.equal((await connectHuaweiModem(host, 'fixture', 'test')).ok, false);
+    assert.equal((await connectStandaloneHuawei(host, 'fixture', 'test')).ok, false);
+    assert.deepEqual(paths, []);
+    assert.equal((await connectHuaweiModem(host, 'fixture', 'test', { driver: 'huawei', manual: true, skipSync: true })).ok, true);
+    assert.equal(paths.filter(path => path === '/login.cgi').length, 1);
+  } finally {
+    if (previous === undefined) delete process.env.ONEWIFI_MANUAL_LOGIN;
+    else process.env.ONEWIFI_MANUAL_LOGIN = previous;
+  }
+});
+
+test('both disconnect routes release only the active Huawei session and respect Device Approval', async t => {
+  const dir = mkdtempSync(join(import.meta.dirname, 'logout-'));
+  cpSync(new URL('../server/', import.meta.url), join(dir, 'server'), { recursive: true });
+  const load = file => import(pathToFileURL(join(dir, 'server', file)).href);
+  const db = await load('db.js');
+  db.initSchema();
+  db.initCleanDatabase();
+  const modem = await load('liveModem.js');
+  const { createApiRouter } = await load('routes.js');
+  const calls = [];
+  let fail = false;
+  const router = createServer(async (req, res) => {
+    if (req.url === '/asp/GetRandCount.asp') return res.end('challenge');
+    if (req.url === '/login.cgi') {
+      res.setHeader('Set-Cookie', 'Cookie=body:Language:english:id=original');
+      return res.end('');
+    }
+    if (req.url.endsWith('GetLanUserDevInfo.asp')) return res.end('new USERDevice("fixture")');
+    if (req.url === '/') return res.end('Huawei');
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    calls.push([req.url, req.method, req.headers.cookie, body]);
+    if (req.url.endsWith('GetRandToken.asp')) {
+      res.setHeader('Set-Cookie', 'Cookie=rotated; Path=/');
+      return res.end('logout+token=');
+    }
+    if (fail) return res.end('<title>Failed</title>');
+    res.writeHead(302, { Location: '/html/logout.html' }).end();
+  });
+  const app = express().use(express.json()).use(createApiRouter());
+  const api = await new Promise(resolve => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  await new Promise(resolve => router.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    api.close();
+    router.close();
+    db.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const host = '127.0.0.1:' + router.address().port;
+  const connect = async () => {
+    const result = await modem.connectHuaweiModem(host, 'fixture', 'test', { manual: true, driver: 'huawei', skipSync: true });
+    assert.equal(result.ok, true);
+  };
+  const send = path => fetch('http://127.0.0.1:' + api.address().port + '/modem/' + path, { method: 'POST' });
+  await connect();
+  modem.disconnectHuaweiModem();
+  assert.equal(calls.length, 0);
+  await connect();
+  db.setSetting('admission', { enabled: true, rules: {} });
+  assert.equal((await send('disconnect')).status, 409);
+  assert.equal(calls.length, 0);
+  assert.equal(modem.getModemRuntimeStatus().huaweiAdminSession.connected, true);
+  db.setSetting('admission', { enabled: false, rules: {} });
+  db.setSetting('modem_vaults', { [host]: { host }, other: { host: 'other' } });
+  assert.deepEqual(await (await send('disconnect')).json(), { ok: true, released: true });
+  assert.deepEqual(calls, [
+    ['/html/ssmp/common/GetRandToken.asp', 'POST', 'Cookie=body:Language:english:id=original', ''],
+    ['/logout.cgi?RequestFile=html/logout.html', 'POST', 'Cookie=rotated', 'x.X_HW_Token=logout%2Btoken%3D'],
+  ]);
+  assert.deepEqual(Object.keys(db.getSetting('modem_vaults')), ['other']);
+  assert.equal(modem.getModemRuntimeStatus().huaweiAdminSession.connected, false);
+  await send('disconnect');
+  assert.equal(calls.length, 2);
+  await connect();
+  fail = true;
+  const result = await (await send('huawei-logout')).json();
+  assert.equal(result.released, false);
+  assert.match(result.warning, /disconnected locally/);
+  assert.equal(modem.getModemRuntimeStatus().huaweiAdminSession.connected, false);
+});
 
 test('countdown covers days, hours, the final second and expiration', async () => {
   const source = readFileSync(new URL('../src/accessTime.ts',import.meta.url),'utf8');
@@ -238,8 +472,8 @@ test('Android lock blocks access before login and after a password change', asyn
         this.value = value;
       },
     };
-  ` + code.replace(/const OneWifiNative = registerPlugin.*?;/, 'const OneWifiNative = storage;'));
-  const { handleNativeApi, legacy, storage } = await import(pathToFileURL(module).href);
+  ` + code.replace(/const OneWifiNative = registerPlugin.*?;/, 'const OneWifiNative = storage;') + '\nexport { session };');
+  const { handleNativeApi, legacy, storage, session } = await import(pathToFileURL(module).href);
   await assert.rejects(handleNativeApi('/bootstrap'), /Storage unavailable/);
   assert.equal(legacy.size, 2);
   storage.fail = false;
@@ -255,6 +489,22 @@ test('Android lock blocks access before login and after a password change', asyn
   await assert.rejects(handleNativeApi('/bootstrap'), /UNAUTHORIZED/);
   await send('/auth/login', { username: 'admin', password: 'test-password' });
   await assert.rejects(handleNativeApi('/unknown'), /unavailable/);
+  await t.test('Android logout retains the session cookies for the two requests only', async () => {
+    const requests = [];
+    storage.httpRequest = async request => {
+      requests.push(request);
+      return requests.length === 1 ? { status: 200, body: 'nonce' } :
+        { status: 302, location: '/login.asp', body: '' };
+    };
+    Object.assign(session, { connected: true, driver: 'huawei', host: 'router.invalid', cookies: { Cookie: 'fixture' } });
+    assert.equal((await send('/modem/disconnect', {})).released, true);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].headers.Cookie, 'Cookie=fixture');
+    assert.equal(requests[1].body, 'x.X_HW_Token=nonce');
+    assert.equal(requests[1].followRedirects, false);
+    assert.deepEqual(session.cookies, {});
+    assert.equal(session.connected, false);
+  });
 });
 
 test('browser access requires same origin or exact trust, including private network preflight', async t => {
@@ -418,6 +668,44 @@ test('approval mode enforces access on simulated Huawei and ZTE radios, retries,
   await reconcileApproval();
   verify(false);
   assert.throws(() => configureApproval(true, []));
+  await t.test('a newly detected dummy client is denied on both simulated access points until approved', async () => {
+    const { recordStations } = await load('admission.js');
+    const dummy = { mac: guest.mac_address, ip: guest.ip_address, host: 'ext.test' };
+    const gateway = createServer((req, res) => {
+      // Model only the filter tables written by the real drivers. No external traffic.
+      const mac = req.headers['x-fixture-mac'];
+      const denied = req.url === '/extender'
+        ? secondary.rules.some(row => row.MACAddress === mac)
+        : primary.macFilters.some(row => row.mac === mac);
+      res.writeHead(denied ? 403 : 204).end();
+    });
+    await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+    const probe = async (mac, expected) => {
+      for (const path of ['/gateway', '/extender']) {
+        const response = await fetch('http://127.0.0.1:' + gateway.address().port + path,
+          { headers: { 'x-fixture-mac': mac } });
+        assert.equal(response.status, expected);
+      }
+    };
+    try {
+      configureApproval(true, [1]);
+      recordStations([dummy]);
+      assert.equal(rule().mode, 'pending');
+      await reconcileApproval();
+      assert.equal(rule().pending, false);
+      verify(true);
+      await probe(dummy.mac, 403);
+      await probe(device(1).mac_address, 204);
+      decideAccess(device(2), 'trusted');
+      await reconcileApproval();
+      verify(false);
+      await probe(dummy.mac, 204);
+    } finally {
+      gateway.close();
+      configureApproval(false);
+      await reconcileApproval();
+    }
+  });
   configureApproval(true, [1]);
   assert.throws(() => decideAccess(device(3), 'blocked'));
   const existing = getSetting('admission');

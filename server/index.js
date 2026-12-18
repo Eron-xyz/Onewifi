@@ -58,12 +58,15 @@ app.get('*', (req, res, next) => {
   res.sendFile(entry);
 });
 
-const server = app.listen(PORT, '0.0.0.0', () => {
+const localOnly = process.env.ONEWIFI_LOCAL_ONLY === '1';
+const server = app.listen(PORT, localOnly ? '127.0.0.1' : '0.0.0.0', () => {
   initSchema();
   initCleanDatabase(false);
-  const stopDiscovery = startPhoneDiscovery(PORT);
-  server.once('close', stopDiscovery);
-  startPortal(app);
+  if (!localOnly) {
+    const stopDiscovery = startPhoneDiscovery(PORT);
+    server.once('close', stopDiscovery);
+    startPortal(app);
+  }
   startTelemetryEngine();
   console.log(`[OneWiFi] Live Modem-Router Manager running on http://localhost:${PORT}`);
   if (process.platform === 'win32' && process.env.ONEWIFI_OPEN_BROWSER === '1') {

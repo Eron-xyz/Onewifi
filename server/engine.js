@@ -365,7 +365,7 @@ export async function syncRealNetworkIntoDb({ fullSweep = false, triggerArp = fa
 
   // Auto-reconnect saved router session ONLY if vault matches current gateway IP and has saved encrypted password
   let huaweiRuntime = getModemRuntimeStatus();
-  if (!huaweiRuntime.huaweiAdminSession.connected && sys.gatewayIp) {
+  if (process.env.ONEWIFI_MANUAL_LOGIN !== '1' && !huaweiRuntime.huaweiAdminSession.connected && sys.gatewayIp) {
     const vaults = getSetting('modem_vaults', {});
     const legacyVault = getSetting('modem_vault', null);
     const matchedVault =
@@ -983,7 +983,8 @@ export function startTelemetryEngine() {
   if (timer) return;
   startApprovalScheduler();
   setInterval(pollApprovalStations, 2000);
-  syncRealNetworkIntoDb({ fullSweep: false, triggerArp: false })
+  // Manual sessions start network discovery through the explicit connect route.
+  if (process.env.ONEWIFI_MANUAL_LOGIN !== '1') syncRealNetworkIntoDb({ fullSweep: false, triggerArp: false })
     .then(() => {
       // Immediately follow up with a fast background full subnet sweep so ALL connected Wi-Fi & LAN devices appear automatically!
       setTimeout(() => {

@@ -1,6 +1,7 @@
 import { approvalAlerts, approvalEnabled, approvalView, configureApproval, decideAccess, localAdmin } from './admission.js';
 import { pauseExpiry, portForward } from './validation.js';
 import express from 'express';
+import { logoutWarning } from './huaweiLogout.js';
 import { phoneTransport, manageLink } from './phoneLink.js';
 import {
   db,
@@ -128,7 +129,7 @@ export function createApiRouter() {
     }
     const routerCfg = getSetting('router', {});
     const targetHost = String(host || routerCfg.lan_ip || '192.168.100.1').trim();
-    const result = await connectHuaweiModem(targetHost, effectiveUser, String(password), { driver: driverKey });
+    const result = await connectHuaweiModem(targetHost, effectiveUser, String(password), { driver: driverKey, manual: true });
     if (result.ok) {
       if (remember) {
         const entry = {
@@ -153,14 +154,16 @@ export function createApiRouter() {
   router.post('/modem/huawei-login', handleAsync(handleModemLogin));
   router.post('/modem/connect', handleAsync(handleModemLogin));
 
-  const handleModemLogout = (req, res) => {
+  const handleModemLogout = handleAsync(async (req, res) => {
     if (approvalEnabled()) return res.status(409).json({ error: 'Turn off device approval before unlinking the router.' });
-    disconnectHuaweiModem();
+    const host = getModemRuntimeStatus().huaweiAdminSession.host;
+    const release = disconnectHuaweiModem({ logout: true });
+    // Clear saved login state before yielding to the background reconnect loop.
     db.prepare("DELETE FROM settings WHERE key = 'modem_vault'").run();
     const routerCfg = getSetting('router', {});
-    if (routerCfg.lan_ip) {
+    if (host || routerCfg.lan_ip) {
       const vaults = getSetting('modem_vaults', {});
-      delete vaults[routerCfg.lan_ip];
+      delete vaults[host || routerCfg.lan_ip];
       setSetting('modem_vaults', vaults);
     }
     db.prepare('DELETE FROM devices').run();
@@ -168,9 +171,11 @@ export function createApiRouter() {
     db.prepare('DELETE FROM port_forwards').run();
     db.prepare(`UPDATE lan_ports SET enabled = 1, link_status = 'unknown', link_speed_mbps = 0, duplex = 'auto', connected_label = 'Sync modem to read' WHERE port_number BETWEEN 1 AND 4`).run();
     db.prepare('UPDATE managed_nodes SET connected = 0').run();
-    addAuditLog('modem', 'Disconnected Router Session', '', 'Cleared cached devices & telemetry', 'info', req.user.username);
-    res.json({ ok: true });
-  };
+    const released = await release;
+    const warning = released === false ? logoutWarning : undefined;
+    addAuditLog('modem', 'Disconnected Router Session', '', warning || 'Cleared cached devices & telemetry', warning ? 'warning' : 'info', req.user.username);
+    res.json({ ok: true, released, warning });
+  });
   router.post('/modem/huawei-logout', handleModemLogout);
   router.post('/modem/disconnect', handleModemLogout);
 

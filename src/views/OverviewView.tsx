@@ -163,10 +163,11 @@ export const OverviewView: React.FC<Props> = ({ data, telemetry, onRefresh, onNa
 
   const disconnectModem = async () => {
     try {
-      await api('/modem/disconnect', { method: 'POST' });
+      const { warning } = await api<{ warning?: string }>('/modem/disconnect', { method: 'POST' });
+      if (warning) window.alert(warning);
       setShowModemLogin(false);
       await onRefresh();
-      notify('Disconnected router admin session.', 'info');
+      if (!warning) notify('Disconnected router admin session.', 'info');
     } catch (e) {
       notify((e as Error).message, 'error');
     }

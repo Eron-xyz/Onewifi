@@ -1,3 +1,4 @@
+import { releaseHuaweiSession } from './huaweiLogout.js';
 import dgram from 'node:dgram';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -447,23 +448,31 @@ export async function getWindowsNicStats() {
 async function fetchHuaweiToken(baseUrl, cookieMap) {
   const r = await fetch(`${baseUrl}/asp/GetRandCount.asp`, {
     method: 'POST',
-    headers: { Cookie: formatCookieHeader(cookieMap), Referer: `${baseUrl}/` },
+    redirect: 'manual',
+    headers: {
+      Cookie: formatCookieHeader(cookieMap), Referer: `${baseUrl}/`,
+      Origin: new URL(baseUrl).origin, 'X-Requested-With': 'XMLHttpRequest',
+    },
     signal: AbortSignal.timeout(4000),
   });
+  if (!r.ok) return '';
+  const token = (await r.text()).trim();
+  if (!token || token.startsWith('<')) return '';
   mergeCookies(r, cookieMap);
-  return (await r.text()).trim().replace(/^\uFEFF/, '');
+  return token;
 }
 
 async function huaweiGetRaw(baseUrl, path, cookieMap) {
   try {
     const r = await fetch(`${baseUrl}${path}`, {
+      redirect: 'manual',
       headers: { Cookie: formatCookieHeader(cookieMap), Referer: `${baseUrl}/index.asp` },
       signal: AbortSignal.timeout(5000),
     });
-    mergeCookies(r, cookieMap);
     if (!r.ok) return null;
     const text = await r.text();
-    if (text.includes('txt_Username') && text.includes('login.cgi')) return null;
+    if (/txt_Username|LoginSubmit\s*\(|<form[^>]+login\.cgi/i.test(text) || /login\.asp/i.test(huaweiNavigation(text))) return null;
+    mergeCookies(r, cookieMap);
     return text;
   } catch {
     return null;
@@ -488,6 +497,7 @@ let lastFailedReconnectTs = 0;
 async function ensureHuaweiConnected() {
   const s = modemRuntime.huaweiSession;
   if (s.connected && s.host) return true;
+  if (process.env.ONEWIFI_MANUAL_LOGIN === '1') return false;
   if (reconnectInFlight) return reconnectInFlight;
   if (Date.now() - lastFailedReconnectTs < 10000) return false;
 
@@ -515,6 +525,7 @@ async function ensureHuaweiConnected() {
 }
 
 async function huaweiPostCgi(path, formParams, pageForToken, isRetry = false) {
+  const optionalRefresh = path.startsWith('/userDevSendArp.cgi?');
   const s = modemRuntime.huaweiSession;
   if (!s.connected || !s.host) {
     const ok = await ensureHuaweiConnected();
@@ -526,6 +537,7 @@ async function huaweiPostCgi(path, formParams, pageForToken, isRetry = false) {
     if (pageForToken) {
       const info = await fetchPageOntToken(baseUrl, pageForToken, s.cookies);
       if (!info) {
+        if (optionalRefresh) return { ok: false, message: 'ARP refresh unavailable.' };
         s.connected = false;
         if (!isRetry && (await ensureHuaweiConnected())) {
           return huaweiPostCgi(path, formParams, pageForToken, true);
@@ -559,6 +571,7 @@ async function huaweiPostCgi(path, formParams, pageForToken, isRetry = false) {
     const respText = await r.text();
     const loc = r.headers.get('location') || '';
     if (loc.includes('login.asp') || (respText.includes('txt_Username') && respText.includes('login.cgi'))) {
+      if (optionalRefresh) return { ok: false, message: 'ARP refresh unavailable.' };
       s.connected = false;
       if (!isRetry && (await ensureHuaweiConnected())) {
         return huaweiPostCgi(path, formParams, pageForToken, true);
@@ -584,9 +597,85 @@ async function huaweiPostCgi(path, formParams, pageForToken, isRetry = false) {
   }
 }
 
-export async function connectHuaweiModem(gatewayIp, username, password, { skipSync = false, driver = 'auto' } = {}) {
+function hasHuaweiStations(html) {
+  return parseHuaweiJsObjects(html, 'stAssociatedDevice').some(({ _args }) =>
+    /^(?:[\da-f]{2}:){5}[\da-f]{2}$/i.test(_args[1]));
+}
+
+function huaweiNavigation(html) {
+  return html.match(/\blocation(?:\.href)?\s*=\s*['"]([^'"]+)['"]|\blocation\.(?:replace|assign)\(\s*['"]([^'"]+)['"]/i)?.slice(1).find(Boolean) || '';
+}
+
+function hasHuaweiDashboard(html) {
+  return !!html && /\blogout(?:\.cgi|\s*\()/i.test(html) &&
+    /(?:hwonttoken|onttoken|UserLevel|UserName|MainMenu)/i.test(html);
+}
+
+async function huaweiLoginError(baseUrl, cookies, body, response) {
+  const location = response.headers.get('location') || huaweiNavigation(body);
+  const seconds = body.match(/LockLeftTime\s*=\s*['"]?(\d+)/i)?.[1];
+  if (Number(seconds) > 0) return `Modem login locked for ${seconds}s after failed attempts.`;
+  if (/\bFailStat\s*=\s*(?:['"]1['"]|1\b)/i.test(body)) {
+    return 'Huawei reported a failed login. Check your administrator login in the router’s own web interface before retrying.';
+  }
+  if (/number of login users exceeds|user has already logged in/i.test(body) ||
+      (/<title\b[^>]*>\s*Failed\s*<\/title>/i.test(body) && /\bs1321\b/i.test(body) && /\bs1015\b/i.test(body))) {
+    return 'Huawei may already have this account signed in or be at its session limit. Use Log out in the other router dashboard, or wait for that session to expire, then connect once.';
+  }
+  if (/<title\b[^>]*>\s*Failed\s*<\/title>/i.test(body)) {
+    return 'Huawei declined the sign-in request before opening a session. If the router dashboard is open elsewhere, sign out there before reconnecting.';
+  }
+  if (/login\.asp/i.test(location)) {
+    return 'Huawei redirected OneWiFi back to the login page. Check your session in the router’s web interface.';
+  }
+  if (response.status >= 400 || /txt_Username|LoginSubmit\s*\(/i.test(body)) {
+    return 'Huawei did not complete sign-in. Check the router’s web interface for a login prompt.';
+  }
+  // Some EchoLife builds set the session in a script. Read only a literal
+  // assignment, never execute modem code or navigate to an arbitrary URL.
+  const assignment = body.match(/\bdocument\.cookie\s*=\s*['"]Cookie=(body:Language:[\w-]+:id=[\w.+/=-]+)(?:;|['"])/i);
+  if (assignment && !assignment[1].endsWith('id=-1')) cookies.Cookie = assignment[1];
+  if (!location && /\blocation\b/i.test(body) && /\blogin\.asp\b/i.test(body) &&
+      !response.headers.getSetCookie().length && !assignment) {
+    return 'Huawei returned a sign-in page reference without a session. Sign in directly on the router to check for an additional prompt.';
+  }
+  let dashboard;
+  if (/^\/?(?:index\.asp)?(?:[?#].*)?$/i.test(location) && location) {
+    dashboard = await huaweiGetRaw(baseUrl, '/index.asp', cookies);
+  }
+  const deviceCookies = { ...cookies };
+  const devices = await huaweiGetRaw(baseUrl, '/html/bbsp/common/GetLanUserDevInfo.asp', deviceCookies);
+  if (/\b(?:new|function)\s+USERDevice\s*\(/i.test(devices)) {
+    Object.assign(cookies, deviceCookies);
+    return null;
+  }
+
+  // Some accounts can read port or station status but not the combined LAN list.
+  // Require a new login cookie and structured data, never just an HTTP 200.
+  const issued = /^body:Language:[\w-]+:id=(?!-1$).+$/i.test(cookies.Cookie) || response.headers.getSetCookie().some(raw => {
+    const pair = raw.split(';')[0];
+    const i = pair.indexOf('=');
+    const value = pair.slice(i + 1).trim();
+    return i > 0 && value && !/id=-1$/i.test(value) &&
+      /^(Cookie|SessionID|SID|JSESSIONID)$/i.test(pair.slice(0, i).trim()) &&
+      cookies[pair.slice(0, i).trim()] === value;
+  });
+  if (issued) {
+    if (hasHuaweiDashboard(dashboard)) return null;
+    const stations = await huaweiGetRaw(baseUrl, '/html/amp/wlaninfo/getassociateddeviceinfo.asp', cookies);
+    if (hasHuaweiStations(stations)) return null;
+    const ports = await huaweiGetRaw(baseUrl, '/html/amp/ethinfo/ethinfo.asp', cookies);
+    if (parseHuaweiJsObjects(ports, ['GEInfo', 'stEthInfo']).some(({ _args }) =>
+      /LANPort\.\d+/i.test(_args[0]) && _args.length >= 4)) return null;
+  }
+  return 'OneWiFi could not verify the Huawei session from the device list or router status. Check sign-in in the router’s web interface.';
+}
+
+export async function connectHuaweiModem(gatewayIp, username, password, { skipSync = false, driver = 'auto', manual = false } = {}) {
+  if (!manual && process.env.ONEWIFI_MANUAL_LOGIN === '1') {
+    return { ok: false, error: 'Automatic router sign-in is disabled.' };
+  }
   const host = String(gatewayIp || '192.168.100.1').trim();
-  const baseUrl = `http://${host}`;
 
   try {
     const ident = await probeModemHttpIdentity(host);
@@ -627,58 +716,13 @@ export async function connectHuaweiModem(gatewayIp, username, password, { skipSy
       return { ok: true, driver: chosenDriver, message: res.message, synced };
     }
 
-    // Verified Huawei EchoLife ONT Login
-    const cookieMap = { Cookie: 'body:Language:english:id=-1' };
-    const token = await fetchHuaweiToken(baseUrl, cookieMap);
-    if (!token) {
-      // If Huawei endpoint missing on auto-detect, seamlessly fall back to Universal Mode!
-      if (driver === 'auto') {
-        return connectHuaweiModem(host, username, password, { skipSync, driver: 'universal' });
+    const session = await connectStandaloneHuawei(host, username, password, { manual });
+    if (!session.ok) {
+      if (!session.busy) {
+        modemRuntime.huaweiSession.connected = false;
+        modemRuntime.huaweiSession.lastError = session.error;
       }
-      throw new Error(`Could not obtain X_HW_Token from http://${host}`);
-    }
-
-    const encodedPass = Buffer.from(password, 'utf8').toString('base64');
-    const freshToken = (await fetchHuaweiToken(baseUrl, cookieMap)) || token;
-    const formBody = new URLSearchParams({
-      UserName: username,
-      PassWord: encodedPass,
-      Language: 'english',
-      'x.X_HW_Token': freshToken,
-    });
-
-    const loginRes = await fetch(`${baseUrl}/login.cgi`, {
-      method: 'POST',
-      redirect: 'manual',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Cookie: formatCookieHeader(cookieMap),
-        Referer: `${baseUrl}/`,
-      },
-      body: formBody.toString(),
-      signal: AbortSignal.timeout(6000),
-    });
-
-    mergeCookies(loginRes, cookieMap);
-    const loginBody = await loginRes.text();
-    const location = loginRes.headers.get('location') || '';
-
-    const lockMatch = loginBody.match(/LockLeftTime\s*=\s*['"]?(\d+)['"]?/i);
-    if (lockMatch && Number(lockMatch[1]) > 0) {
-      const msg = `Modem login locked for ${lockMatch[1]}s after failed attempts.`;
-      modemRuntime.huaweiSession.connected = false;
-      modemRuntime.huaweiSession.lastError = msg;
-      return { ok: false, error: msg };
-    }
-
-    const explicitlyFailed = loginBody.includes("FailStat = '1'") || location.includes('login.asp');
-    const verifyHtml = explicitlyFailed ? null : await huaweiGetRaw(baseUrl, '/html/bbsp/common/GetLanUserDevInfo.asp', cookieMap);
-
-    if (explicitlyFailed || !verifyHtml) {
-      const msg = 'Huawei modem rejected the username/password. Verify credentials printed under your modem.';
-      modemRuntime.huaweiSession.connected = false;
-      modemRuntime.huaweiSession.lastError = msg;
-      return { ok: false, error: msg };
+      return session;
     }
 
     modemRuntime.huaweiSession = {
@@ -689,13 +733,14 @@ export async function connectHuaweiModem(gatewayIp, username, password, { skipSy
       host,
       username,
       token: null,
-      cookies: cookieMap,
+      cookies: session.cookies,
       lastSyncAt: new Date().toISOString(),
       lastError: null,
       capabilities: getDriverCapabilities('huawei'),
     };
 
-    const synced = skipSync ? null : await syncHuaweiLiveData({ triggerArp: true });
+    // The optional ARP refresh requires additional permissions on some firmware.
+    const synced = skipSync ? null : await syncHuaweiLiveData();
     return {
       ok: true,
       message: `Connected to Huawei EchoLife ${ident?.productName || 'Modem'} (${host}) as "${username}"`,
@@ -708,7 +753,10 @@ export async function connectHuaweiModem(gatewayIp, username, password, { skipSy
   }
 }
 
-export function disconnectHuaweiModem() {
+// Only an explicit disconnect may contact the previous router. Network changes
+// must never send an old session cookie to a new gateway at the same address.
+export function disconnectHuaweiModem({ logout = false } = {}) {
+  const session = modemRuntime.huaweiSession;
   modemRuntime.huaweiSession = {
     ...modemRuntime.huaweiSession,
     connected: false,
@@ -726,6 +774,13 @@ export function disconnectHuaweiModem() {
     macFilters: [],
     wlanMacFilters: [],
   };
+  if (logout) return releaseHuaweiSession(session, async ({ url, timeoutMs, followRedirects, ...options }) => {
+    const response = await fetch(url, { ...options, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    return {
+      status: response.status, body: await response.text(),
+      location: response.headers.get('location'), setCookies: response.headers.getSetCookie(),
+    };
+  });
 }
 
 function mapWidthCodeToMhz(val) {
@@ -858,7 +913,8 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
       huaweiGetRaw(baseUrl, '/html/bbsp/wlanmacfilter/wlanmacfilter.asp', s.cookies),
     ]);
 
-  if (!devHtml && !ethHtml && !wlanBasicHtml) {
+  if (!devHtml && !ethHtml && !wlanBasicHtml && !hasHuaweiStations(staHtml) &&
+      !hasHuaweiDashboard(await huaweiGetRaw(baseUrl, '/index.asp', s.cookies))) {
     s.connected = false;
     if (!isRetry && (await ensureHuaweiConnected())) {
       return syncHuaweiLiveData({ triggerArp, isRetry: true });
@@ -893,8 +949,8 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
   }
 
   // 1. Parse EXACT Users from GetLanUserDevInfo.asp
-  if (devHtml) {
-    const rawObjs = parseHuaweiJsObjects(devHtml, 'USERDevice');
+  const rawObjs = parseHuaweiJsObjects(devHtml, 'USERDevice');
+  if (rawObjs.length) {
     const byMac = new Map();
     for (const o of rawObjs) {
       const args = o._args;
@@ -954,6 +1010,13 @@ export async function syncHuaweiLiveData({ triggerArp = false, isRetry = false }
       }
     }
     s.clients = Array.from(byMac.values());
+  } else {
+    s.clients = Object.entries(staByMac).map(([mac, sta]) => ({
+      mac, ip: sta.ip, hostname: sta.desc, online: true, connectionType: 'wifi',
+      bandLabel: sta.band, rssiDbm: sta.rssiDbm, rxRateMbps: sta.rxRateMbps,
+      txRateMbps: sta.txRateMbps, wifiMode: sta.wifiMode,
+      domain: '', port: '', vendor: '', lanPortNumber: null,
+    }));
   }
 
   // 2. Parse EXACT LAN 1-4 Ports from ethinfo.asp
@@ -1506,18 +1569,35 @@ async function postStandaloneHuaweiCgi(baseUrl, cookies, pathStr, formParams, pa
   return { ok: !rejected, message: rejected ? `Huawei rejected command (HTTP ${r.status})` : 'Applied live on Huawei Modem!' };
 }
 
-export async function connectStandaloneHuawei(host, username, password) {
+// A second challenge for the same router can invalidate a pending login.
+// Never share a successful result between callers with different credentials.
+const pendingHuaweiLogins = new Set();
+const pausedHuaweiLogins = new Set();
+
+export async function connectStandaloneHuawei(host, username, password, { manual = false } = {}) {
+  if (!manual && process.env.ONEWIFI_MANUAL_LOGIN === '1') {
+    return { ok: false, error: 'Automatic router sign-in is disabled.' };
+  }
   const cleanHost = String(host || '').trim();
   const baseUrl = `http://${cleanHost}`;
+  const key = new URL(baseUrl).origin;
+  if (!manual && pausedHuaweiLogins.has(key)) {
+    return { ok: false, error: 'Automatic sign-in paused after Huawei declined the session. Connect manually.' };
+  }
+  if (pendingHuaweiLogins.has(key)) {
+    return { ok: false, busy: true, error: 'A Huawei sign-in is already in progress. Wait for it to finish.' };
+  }
+  pendingHuaweiLogins.add(key);
   const cookies = { Cookie: 'body:Language:english:id=-1' };
   try {
     const token = await fetchHuaweiToken(baseUrl, cookies);
     if (!token) return { ok: false, error: `Could not reach Huawei login at http://${cleanHost}` };
-    const freshToken = (await fetchHuaweiToken(baseUrl, cookies)) || token;
     const lr = await fetch(`${baseUrl}/login.cgi`, {
       method: 'POST',
       redirect: 'manual',
       headers: {
+        Origin: new URL(baseUrl).origin,
+        Accept: 'text/html,application/xhtml+xml',
         'Content-Type': 'application/x-www-form-urlencoded',
         Cookie: formatCookieHeader(cookies),
         Referer: `${baseUrl}/`,
@@ -1526,18 +1606,18 @@ export async function connectStandaloneHuawei(host, username, password) {
         UserName: username || 'root',
         PassWord: Buffer.from(String(password || ''), 'utf8').toString('base64'),
         Language: 'english',
-        'x.X_HW_Token': freshToken,
+        'x.X_HW_Token': token,
       }).toString(),
       signal: AbortSignal.timeout(6000),
     });
     mergeCookies(lr, cookies);
     const body = await lr.text();
-    const loc = lr.headers.get('location') || '';
-    const failed = body.includes("FailStat = '1'") || loc.includes('login.asp');
-    const verify = failed ? null : await huaweiGetRaw(baseUrl, '/html/bbsp/common/GetLanUserDevInfo.asp', cookies);
-    if (failed || !verify) {
-      return { ok: false, error: 'Huawei modem rejected the username/password.' };
+    const error = await huaweiLoginError(baseUrl, cookies, body, lr);
+    if (error) {
+      pausedHuaweiLogins.add(key);
+      return { ok: false, error };
     }
+    pausedHuaweiLogins.delete(key);
     return {
       ok: true,
       cookies,
@@ -1547,6 +1627,8 @@ export async function connectStandaloneHuawei(host, username, password) {
     };
   } catch (err) {
     return { ok: false, error: `Huawei connection error: ${err.message}` };
+  } finally {
+    pendingHuaweiLogins.delete(key);
   }
 }
 

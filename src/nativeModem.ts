@@ -1,4 +1,5 @@
 import { syncWifi } from '../server/wifiSync.js';
+import { releaseHuaweiSession, logoutWarning } from '../server/huaweiLogout.js';
 import { pauseExpiry, portForward } from '../server/validation.js';
 import { registerPlugin } from '@capacitor/core';
 import type {
@@ -3302,6 +3303,7 @@ async function dispatchNativeApi<T = unknown>(pathStr: string, options: RequestI
   }
 
   if ((pathStr === '/modem/huawei-logout' || pathStr === '/modem/disconnect') && method === 'POST') {
+    const release = releaseHuaweiSession(session, nativeHttp);
     session.connected = false;
     session.cookies = {};
     session.token = '';
@@ -3312,8 +3314,10 @@ async function dispatchNativeApi<T = unknown>(pathStr: string, options: RequestI
     store.nodes = [];
     saveStore();
     await tickNativeTelemetry();
-    addLog('modem', 'Disconnected Router', session.host, 'Cleared cached data', 'info');
-    return { ok: true } as T;
+    const released = await release;
+    const warning = released === false ? logoutWarning : undefined;
+    addLog('modem', 'Disconnected Router', session.host, warning || 'Cleared cached data', warning ? 'warning' : 'info');
+    return { ok: true, released, warning } as T;
   }
 
   if (pathStr === '/router/reboot' && method === 'POST') {

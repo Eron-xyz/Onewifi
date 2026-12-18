@@ -7,6 +7,7 @@ import {
   EyeOff,
   LayoutGrid,
   Lock,
+  LogOut,
   Radio,
   RefreshCw,
   Server,
@@ -101,6 +102,9 @@ export default function App() {
     remember: true,
   });
   const [linkingModem, setLinkingModem] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
   const [linkErr, setLinkErr] = useState('');
   const [showLinkPass, setShowLinkPass] = useState(false);
 
@@ -416,6 +420,26 @@ export default function App() {
   const detectedDriverLabel = modemStatus?.brandLabel || 'Wi-Fi Router';
   const detectedHost = modemStatus?.huaweiAdminSession?.host || data.router.lan_ip || '192.168.100.1';
 
+  const logoutRouter = async () => {
+    if (loggingOut || data.approval?.enabled) return;
+    setLoggingOut(true);
+    setLogoutError('');
+    try {
+      const result = await api<{ warning?: string }>('/modem/disconnect', { method: 'POST' });
+      setLinkErr(result.warning || '');
+      setModemCreds(prev => ({ ...prev, password: '' }));
+      setShowLinkPass(false);
+      setLinkedNow(false);
+      setResults([]);
+      setConfirmLogout(false);
+      await loadBootstrap();
+    } catch (error) {
+      setLogoutError((error as Error).message);
+    } finally {
+      setLoggingOut(false);
+    }
+  };
+
   const handleLinkModemSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLinkingModem(true);
@@ -677,11 +701,36 @@ export default function App() {
             </span>
           </div>
 
-          <span className="flex items-center gap-2 shrink-0 text-sm" role="status">
-            <span className={`w-2 h-2 rounded-full ${stale ? "bg-amber-400" : "bg-emerald-400"}`} />
-            {agentOffline ? 'Offline' : stale ? 'Reconnecting' : 'Live'}
-          </span>
+          <div className="flex items-center gap-3 sm:gap-5 shrink-0">
+            <span className="flex items-center gap-2 text-sm" role="status">
+              <span className={`w-2 h-2 rounded-full ${stale ? "bg-amber-400" : "bg-emerald-400"}`} />
+              <span className="max-[420px]:sr-only">{agentOffline ? 'Offline' : stale ? 'Reconnecting' : 'Live'}</span>
+            </span>
+            <button type="button" className="btn-onyx-secondary" aria-haspopup="dialog"
+              onClick={() => { setLogoutError(''); setConfirmLogout(true); }}>
+              <LogOut className="w-4 h-4" aria-hidden="true" /> Log out
+            </button>
+          </div>
         </header>
+        {confirmLogout && (
+          <Sheet title="Log out of the router" onDismiss={() => { if (!loggingOut) setConfirmLogout(false); }}>
+            <div className="onyx-card w-full max-w-sm p-5 space-y-4">
+              <h2 className="text-lg font-semibold">Log out of the router?</h2>
+              <p className="text-sm leading-relaxed text-zinc-300">
+                {data.approval?.enabled
+                  ? 'Device Approval needs an active router session. Turn it off before logging out.'
+                  : 'OneWiFi will end the router session and forget the saved router login. Anyone using this agent will need to reconnect.'}
+              </p>
+              {logoutError && <p role="alert" className="text-sm text-red-400">{logoutError}</p>}
+              <div className="flex justify-end gap-3">
+                <button type="button" autoFocus className="btn-onyx-secondary" disabled={loggingOut}
+                  onClick={() => setConfirmLogout(false)}>{data.approval?.enabled ? 'Close' : 'Cancel'}</button>
+                {!data.approval?.enabled && <button type="button" className="btn-onyx-danger" disabled={loggingOut}
+                  onClick={logoutRouter}>{loggingOut ? 'Logging out…' : 'Log out'}</button>}
+              </div>
+            </div>
+          </Sheet>
+        )}
 
         <main
           className={'flex-1 px-3.5 sm:px-6 lg:px-8 max-w-[1380px] w-full mx-auto min-w-0 ' +

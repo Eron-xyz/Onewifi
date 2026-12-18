@@ -426,9 +426,10 @@ export const SystemView: React.FC<Props> = ({ data, telemetry, onRefresh, notify
             <button
               onClick={() => runAction(async () => {
                 if (!window.confirm('Unlink this modem and lock OneWiFi until you sign in again?')) return;
-                await api('/modem/disconnect', { method: 'POST' });
+                const { warning } = await api<{ warning?: string }>('/modem/disconnect', { method: 'POST' });
+                if (warning) window.alert(warning);
                 await onRefresh();
-                notify('Modem unlinked.', 'info');
+                if (!warning) notify('Modem unlinked.', 'info');
               })}
               className="btn-onyx-secondary"
             >
